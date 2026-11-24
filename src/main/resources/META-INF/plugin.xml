@@ -2,7 +2,7 @@
 <idea-plugin>
     <id>com.workreport.ai-assistant</id>
     <name>Agent Coding Assistant</name>
-    <version>3.3.2</version>
+    <version>3.3.3</version>
     <vendor url="https://github.com/stephen-coding/workreport">WeeklyReport</vendor>
     <description><![CDATA[
         AI coding agent for IntelliJ-based IDEs. Chat with a language-agnostic agent core
@@ -37,6 +37,22 @@
     <resource-bundle>messages.AgentBundle</resource-bundle>
 
     <change-notes><![CDATA[
+<h3>3.3.3</h3>
+<ul>
+  <li>Long tasks no longer stop by accident: send and stop share one round button, so the tap that
+      lands right after sending used to cancel the task the Shell had just started. Clicks within
+      the first second of a run are now read as a double-click and ignored.</li>
+  <li>Closing a tab whose task is still running asks first; clearing a conversation from history
+      reuses that single dialog, so a stray click can no longer end a long run.</li>
+  <li>Cancels are traceable: <code>chat/cancel</code> and <code>session/delete</code> log the task
+      id and their origin, and each task trace records a <code>cancel_request</code> event.</li>
+  <li>An empty <code>taskId</code> no longer means "stop every task"; unknown ids only log a warning.</li>
+</ul>
+<p>中文说明：修复长任务被误停——发送与停止共用一个按钮，此前发送后紧接着的第二下点击会把刚起来的
+任务取消；现在任务起跑 1 秒内的点击视为连点并忽略。关闭仍在运行任务的标签会先确认（从历史里删除会话
+复用同一张弹框，不再二次询问）；<code>chat/cancel</code> 与 <code>session/delete</code> 都记录任务 id 与
+来源，任务级 trace 新增 <code>cancel_request</code>；空的 <code>taskId</code> 不再等于「停掉全部任务」。</p>
+
 <h3>3.3.2</h3>
 <ul>
   <li>The task checklist keeps itself up to date now: the per-round status block repeats the

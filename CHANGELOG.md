@@ -3,6 +3,17 @@
 Mirror of `plugin.xml` `<change-notes>`: every released version gets one section here, and the
 Marketplace entry is copied from it. Core, Shell and VS Code Shell share the numbered release.
 
+## 3.3.3
+
+3.3.3 修复长任务被误停：停止键增加保护窗口，关闭运行中标签先确认，中断来源全程可追溯。
+
+- **长任务防误停**：停止键与发送共用一个按钮，`chat/start` 毫秒级返回后按钮立刻变停止，此前发送后紧接着的第二下点击（双击 / 补点）会把刚跑起来的任务取消；现在任务起跑 1 秒内的点击视为连点直接忽略，之后一点即停（`ChatComposer` 的 `STOP_GUARD_MS` / `busySinceMs`）。
+- **关标签确认**：关闭仍在运行任务的标签先弹一次确认（新增 `session.closeRunning.*` 中英各 3 键），从历史里删除会话复用同一张弹框，不再二次询问；关闭标签与面板释放各写一条 `chat/cancel from ... task=` 日志。
+- **取消来源可追**：Core 侧 `chat/cancel` 与 `session/delete` 都记录任务 id 与在跑任务表，任务级 trace 新增 `cancel_request`（含 `reason="session-delete"`），再出现「长任务自己停」时可以直接区分停止键、关标签与进程关停。
+- **取消语义收紧**：`_cancel` 的空 `taskId` 不再等于「取消全部任务」（旧的真值判断把空串放大成全局取消），未知 id 只告警不动作；新增 `core/tests/test_cancel.py` 覆盖空串 / 指定 / 未知 / `None` 四条路径。
+- **根因结论**：11-24 的两次中断都不是 Core 自发取消——10:27 那次是 `deepseek-flash` 建连 10s 超时重试后失败（网络侧），10:28 那次是 LLM 已 200 OK 后 56s 收到外部 `task.cancel()`（Shell 侧 `chat/cancel`）；同一天 8 轮 / 147s 的 team 任务正常跑完，可排除时长上限。
+- **验证**：Core 单测 **319 例**全绿（新增 4 例取消路径）、`mvn -DskipTests compile` BUILD SUCCESS；`pom.xml`、`plugin.xml` 与内置 Core 可执行文件同步 3.3.3。
+
 ## 3.3.2
 
 修复任务清单进度不回写与「回到底部」按钮点击无效；新增任务级诊断日志（`~/.agent/logs/tasks`）。
