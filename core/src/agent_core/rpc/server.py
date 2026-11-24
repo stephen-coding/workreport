@@ -461,7 +461,15 @@ class RpcServer:
         if method == "settings/update":
             self._apply_settings(params)
         elif method == "chat/cancel":
-            self._cancel(params.get("taskId"))
+            cancel_id = params.get("taskId")
+            # Name the caller and the target: a long task that dies mid-LLM otherwise
+            # looks self-inflicted, and the Shell cannot be questioned after the fact.
+            # 取消来源与目标都落日志：长任务突然停下时不能只剩一句 cancelled。
+            LOGGER.info("chat/cancel requested: task=%r running=%s",
+                        cancel_id, list(self._tasks))
+            diagnostics.emit("cancel_request", task=str(cancel_id or ""),
+                             running=len(self._tasks))
+            self._cancel(cancel_id)
         elif method == "ide/hello":
             # The Shell tells us which optional notifications it can render; ask/user is
             # only sent to a Shell that understands it.
@@ -550,6 +558,11 @@ class RpcServer:
                 continue
             task = self._tasks.get(task_id)
             if task is not None and not task.done():
+                # Deleting a conversation from history stops its running task too: name the
+                # pair, otherwise a killed long task looks like a stop-button press.
+                # 删除历史会话会连带停掉在跑的任务：记下这对 id，避免和「停止」按钮混淆。
+                LOGGER.info("cancelling task %s (session %s deleted)", task_id, session_id)
+                diagnostics.emit("cancel_request", task=task_id, reason="session-delete")
                 task.cancel()
 
     def _bind_project_root(self, project_root: Optional[str]) -> None:
@@ -965,10 +978,19 @@ class RpcServer:
                     "askId": ask_id, "taskId": _current_task.get()})
 
     def _cancel(self, task_id: Optional[str]) -> None:
-        if task_id:
-            task = self._tasks.get(task_id)
-            if task:
+        # An empty id is a Shell bookkeeping slip, not "stop everything": the old
+        # truthiness check turned "" into a request that killed every running session.
+        # 空 id 是 Shell 记错的 taskId，不等于「全部停止」；旧写法会把所有会话一起杀掉。
+        if task_id is not None:
+            task = self._tasks.get(str(task_id))
+            if task is None:
+                LOGGER.warning("chat/cancel for unknown task %r (running=%s)",
+                               task_id, list(self._tasks))
+            else:
+                LOGGER.info("cancelling task %s", task_id)
                 task.cancel()
             return
+        LOGGER.warning("chat/cancel without a taskId: cancelling %d task(s)",
+                       len(self._tasks))
         for task in list(self._tasks.values()):
             task.cancel()

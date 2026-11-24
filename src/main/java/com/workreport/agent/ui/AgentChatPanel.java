@@ -198,9 +198,31 @@ public final class AgentChatPanel extends SimpleToolWindowPanel implements Dispo
     }
 
     private void closeSession(ChatSessionPanel session) {
+        closeSession(session, true);
+    }
+
+    // ``confirmRunning`` is false for the history-delete path: that dialog already said the
+    // stored conversation goes away, so asking again about the task reads as a second error.
+    // 删除历史会话的路径不再重复确认：前一张弹框已经说明会话会被删掉。
+    private void closeSession(ChatSessionPanel session, boolean confirmRunning) {
         if (session == null) {
             return;
         }
+        // A running task dies with the tab, so closing has to be an explicit decision:
+        // a stray click on the tab's close cross must not end a long team run.
+        // 关闭标签会连带取消在跑的任务，因此必须是一次明确的决定：误点关闭叉不能干掉长任务。
+        if (confirmRunning && session.isBusy() && Messages.showYesNoDialog(project,
+                AgentBundle.message("session.closeRunning.message", session.displayTitle()),
+                AgentBundle.message("session.closeRunning.title"),
+                AgentBundle.message("session.closeRunning.close"),
+                AgentBundle.message("common.cancel"),
+                Messages.getWarningIcon()) != Messages.YES) {
+            return;
+        }
+        // A running task dies with the tab, so the close has to be in the log too:
+        // otherwise a cancelled long task only shows "cancelled" in the Core trace.
+        // 关闭标签会连带取消任务：这里记一笔，否则 Core 侧只看到一句 cancelled。
+        LOG.info("close session " + session.sessionId() + " task=" + session.taskId());
         // Remember the slot first: the tab that follows should move into it, so the
         // strip closes the gap instead of keeping an empty frame.
         // 先记住位置：关闭后由后面的标签补上，标签条收紧而不是留一个空框。
@@ -792,7 +814,7 @@ public final class AgentChatPanel extends SimpleToolWindowPanel implements Dispo
             ApplicationManager.getApplication().invokeLater(() -> {
                 ChatSessionPanel open = sessions.get(entry.id);
                 if (open != null) {
-                    closeSession(open);
+                    closeSession(open, false);
                 }
                 // Say how much disk the delete actually reclaimed.
                 // 告诉用户这次删除真正释放了多少磁盘。
@@ -1004,6 +1026,7 @@ public final class AgentChatPanel extends SimpleToolWindowPanel implements Dispo
 
     @Override
     public void dispose() {
+        LOG.info("dispose agent panel (project closing)");
         coreService.setMessageHandler(null);
         for (ChatSessionPanel session : sessions.values()) {
             session.dispose();

@@ -584,11 +584,20 @@ public final class ChatSessionPanel extends JPanel {
     // Cancel only this session's task; other sessions keep running.
     // 只取消本会话的任务，不影响其它会话。
     public void onStop() {
+        onStop("stop-button");
+    }
+
+    // ``source`` names the trigger: the same cancel arrives from the stop button, a
+    // closed tab and the panel disposal, and a long task killed by mistake needs that
+    // distinction in the log.
+    // 记录触发来源：停止按钮、关闭标签、面板释放都走同一条取消路径。
+    public void onStop(String source) {
         String taskId = currentTaskId;
         JsonRpcConnection conn = coreService.connectionOrNull();
         if (conn == null || taskId == null) {
             return;
         }
+        LOG.info("chat/cancel from " + source + " task=" + taskId);
         Map<String, Object> params = new HashMap<>();
         params.put("taskId", taskId);
         conn.notify("chat/cancel", params);
@@ -1284,7 +1293,7 @@ public final class ChatSessionPanel extends JPanel {
 
         @Override
         public void onStop() {
-            ChatSessionPanel.this.onStop();
+            ChatSessionPanel.this.onStop("stop-button");
         }
 
         @Override
@@ -1321,7 +1330,8 @@ public final class ChatSessionPanel extends JPanel {
     // Cancel the running task (if any) and release UI resources when the tab closes.
     // 关闭标签时取消仍在跑的任务并释放界面资源。
     public void dispose() {
-        onStop();
+        LOG.info("dispose session " + sessionId + " task=" + currentTaskId);
+        onStop("dispose");
         metaTicker.stop();
         // Never leave a Core confirmation unanswered when the tab goes away.
         // 标签关闭时不能把 Core 的确认请求悬空:统一按拒绝回传。

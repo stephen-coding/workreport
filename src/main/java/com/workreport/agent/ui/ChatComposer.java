@@ -123,6 +123,11 @@ public final class ChatComposer extends JPanel {
     private List<TeamOption> teams = List.of();
     private String activeTeam = "";
     private boolean busy;
+    // The round button both sends and stops, so the tap that lands right after sending is
+    // a double-click, not a decision: a long task died that way, hence the guard window.
+    // 同一个按钮兼任发送与停止：发送后紧接着的第二下是连点，不是真想停，需要保护窗口。
+    private static final long STOP_GUARD_MS = 1000;
+    private long busySinceMs;
     private boolean collapseAfterSend;
     private int lastNotifiedHeight;
     // Typing coalescing: a full re-measure runs once the user pauses briefly.
@@ -164,6 +169,12 @@ public final class ChatComposer extends JPanel {
         sendButton.setToolTipText(AgentBundle.message("ui.composer.send.tip"));
         sendButton.addActionListener(e -> {
             if (busy) {
+                // Ignore the fast re-click: stop is deliberate only once the task has been
+                // running for the guard window.
+                // 连点的第二下忽略：任务跑过保护窗口之后，点停止才算真的要停。
+                if (System.currentTimeMillis() - busySinceMs < STOP_GUARD_MS) {
+                    return;
+                }
                 listener.onStop();
                 return;
             }
@@ -334,6 +345,9 @@ public final class ChatComposer extends JPanel {
     }
 
     public void setBusy(boolean busy) {
+        if (busy && !this.busy) {
+            busySinceMs = System.currentTimeMillis();
+        }
         this.busy = busy;
         sendButton.setIcon(busy ? stopIcon : sendIcon);
         sendButton.setToolTipText(AgentBundle.message(busy ? "ui.composer.stop.tip" : "ui.composer.send.tip"));
