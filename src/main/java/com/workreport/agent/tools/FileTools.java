@@ -16,10 +16,11 @@ import java.util.stream.Stream;
 // read_file / list_dir 工具实现。
 public final class FileTools {
 
-    private static final long MAX_FILE_BYTES = 512 * 1024;
     private static final int MAX_LIST_ENTRIES = 300;
 
     private final Project project;
+    private EditTools editTools;
+    public void setEditTools(EditTools editTools) { this.editTools = editTools; }
 
     public FileTools(Project project) {
         this.project = project;
@@ -29,21 +30,10 @@ public final class FileTools {
         if (!args.has("path")) {
             return ToolResult.fail("缺少参数 path");
         }
-        Path path = resolve(args.get("path").getAsString());
-        if (path == null) {
-            return ToolResult.fail("路径无效或越出项目根目录");
-        }
-        if (!Files.isRegularFile(path)) {
-            return ToolResult.fail("文件不存在: " + path);
-        }
         try {
-            long size = Files.size(path);
-            if (size > MAX_FILE_BYTES) {
-                return ToolResult.fail("文件过大（" + size + " 字节），请用 start_line/end_line 指定范围");
-            }
             // Never assume UTF-8: logs written by PowerShell 5 are UTF-16/GBK.
             // 不假定 UTF-8：PowerShell 5 重定向出来的日志常是 UTF-16/GBK。
-            FileText.Decoded decoded = FileText.read(path);
+            FileText.Decoded decoded = editTools.read(args.get("path").getAsString());
             List<String> lines = FileText.splitLines(decoded.text());
             if (lines.isEmpty()) {
                 return ToolResult.ok("（空文件）");
@@ -63,6 +53,8 @@ public final class FileTools {
                 sb.append("（文件编码 " + decoded.label() + "，已按原编码解码）\n");
             }
             return ToolResult.ok(sb.toString());
+        } catch (com.workreport.agent.changes.ChangeModel.ChangeException e) {
+            return ToolResult.fail(e.code, "failed", e.getMessage());
         } catch (IOException e) {
             return ToolResult.fail("读取失败: " + e.getMessage());
         }

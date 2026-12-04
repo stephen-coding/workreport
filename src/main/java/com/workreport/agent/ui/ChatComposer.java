@@ -56,7 +56,10 @@ public final class ChatComposer extends JPanel {
 
         void onModelChanged(String modelName);
 
-        void onAutoAcceptChanged(boolean autoAccept);
+        // Edit review mode: selected means "review after write" (the default); unselected means
+        // the per-write preview card. Deletes always ask in both modes.
+        // 编辑审阅模式：选中 = 写入后审阅（默认），未选 = 写入前预览；两种模式删除都单独确认。
+        void onEditReviewModeChanged(boolean afterApply);
 
         // A team was picked (empty name = switched off).
         // 用户选定了团队（空名表示关闭）。
@@ -107,7 +110,7 @@ public final class ChatComposer extends JPanel {
     private final UiButton settingsButton;
     private final UiButton sendButton;
     private final UiButton modelButton;
-    private final UiButton autoButton;
+    private final UiButton editButton;
     private final UiButton teamButton;
     private final UiButton artifactsButton;
     private final ComposerBox box;
@@ -186,13 +189,13 @@ public final class ChatComposer extends JPanel {
         modelButton.setToolTipText(AgentBundle.message("composer.model.tip"));
         modelButton.addActionListener(e -> showModelMenu());
 
-        autoButton = new UiButton(AgentBundle.message("composer.auto"), UiButton.Kind.OUTLINE);
-        autoButton.setPadding(7, 3);
-        autoButton.setToolTipText(AgentBundle.message("composer.auto.tip"));
-        autoButton.addActionListener(e -> {
-            boolean next = !autoButton.isSelected();
-            autoButton.setSelected(next);
-            listener.onAutoAcceptChanged(next);
+        editButton = new UiButton(AgentBundle.message("composer.editMode.after"), UiButton.Kind.OUTLINE);
+        editButton.setPadding(7, 3);
+        editButton.setToolTipText(AgentBundle.message("composer.editMode.tip"));
+        editButton.addActionListener(e -> {
+            boolean next = !editButton.isSelected();
+            applyEditMode(next);
+            listener.onEditReviewModeChanged(next);
         });
 
         // Team switch: "no team" is a real choice, so the menu always has that first row.
@@ -260,8 +263,21 @@ public final class ChatComposer extends JPanel {
         modelButton.repaint();
     }
 
-    public void setAutoAccept(boolean value) {
-        autoButton.setSelected(value);
+    // Selected = review after write; the label states the mode instead of relying on the tint.
+    // 选中 = 写入后审阅；文案直接说明模式，不只靠底色。
+    public void setEditReviewMode(boolean afterApply) {
+        applyEditMode(afterApply);
+    }
+
+    private void applyEditMode(boolean afterApply) {
+        editButton.setSelected(afterApply);
+        editButton.setText(AgentBundle.message(afterApply
+                ? "composer.editMode.after" : "composer.editMode.before"));
+        editButton.revalidate();
+        editButton.repaint();
+        if (toolbar != null) {
+            toolbar.revalidate();
+        }
     }
 
     // Roster arrived from the Core: show the active team (or the "none" label) and keep the list.
@@ -522,7 +538,7 @@ public final class ChatComposer extends JPanel {
         left.add(teamButton);
         left.add(artifactsButton);
         left.add(toolbarDivider());
-        left.add(autoButton);
+        left.add(editButton);
 
         JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, UiMetrics.xs(), 0));
         right.setOpaque(false);

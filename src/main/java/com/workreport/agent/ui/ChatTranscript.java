@@ -73,6 +73,20 @@ public final class ChatTranscript extends JPanel {
         view.addToolLine(text, running, failed);
     }
 
+    // One structured step per tool call (see TranscriptView).
+    // 每次工具调用一条结构化步骤（见 TranscriptView）。
+    public void beginTool(String key, String text) {
+        view.beginTool(key, text);
+    }
+
+    public void updateTool(String key, String text, String state) {
+        view.updateTool(key, text, state);
+    }
+
+    public void setStepsRunning(boolean running) {
+        view.setStepsRunning(running);
+    }
+
     public void addNotice(String text) {
         view.addNotice(text);
     }

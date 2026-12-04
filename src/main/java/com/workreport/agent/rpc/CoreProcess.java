@@ -18,6 +18,7 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 // Manages the Agent Core child process (python -m agent_core).
 // 管理 Agent Core 子进程（python -m agent_core）。
@@ -27,6 +28,7 @@ public final class CoreProcess implements Disposable {
     private static final int MAX_STDERR_LINES = 50;
 
     private final Object writeLock = new Object();
+    private final AtomicBoolean disposed = new AtomicBoolean();
     private final Deque<String> stderrTail = new ArrayDeque<>();
 
     private Process process;
@@ -98,23 +100,25 @@ public final class CoreProcess implements Disposable {
         return process.getInputStream();
     }
 
-    public void writeLine(@NotNull String line) {
+    public boolean writeLine(@NotNull String line) {
         synchronized (writeLock) {
-            if (stdin == null) {
-                return;
+            if (stdin == null || disposed.get()) {
+                return false;
             }
             try {
                 stdin.write(line);
                 stdin.write("\n");
                 stdin.flush();
+                return true;
             } catch (IOException e) {
                 LOG.warn("failed to write to agent core", e);
+                return false;
             }
         }
     }
 
     public boolean isAlive() {
-        return process != null && process.isAlive();
+        return !disposed.get() && process != null && process.isAlive();
     }
 
     public String stderrTail() {
@@ -125,9 +129,10 @@ public final class CoreProcess implements Disposable {
 
     @Override
     public void dispose() {
-        if (process == null) {
+        if (!disposed.compareAndSet(false, true) || process == null) {
             return;
         }
+        process.destroy();
         try {
             if (stdin != null) {
                 stdin.close();
@@ -135,7 +140,6 @@ public final class CoreProcess implements Disposable {
         } catch (IOException ignored) {
             // best effort
         }
-        process.destroy();
         try {
             if (!process.waitFor(3, TimeUnit.SECONDS)) {
                 process.destroyForcibly();

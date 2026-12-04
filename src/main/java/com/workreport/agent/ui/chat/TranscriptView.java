@@ -30,6 +30,27 @@ public interface TranscriptView {
         addToolLine(text);
     }
 
+    // Structured lifecycle of one tool call, keyed by invocationId: the start event creates the
+    // entry, progress/end events rewrite it. `state` is queued / awaiting_approval / running /
+    // succeeded / failed / cancelled / not_executed / unknown. Renderers without a step model
+    // fall back to plain lines.
+    // 单次工具调用的结构化生命周期，按 invocationId 索引：开始事件创建，进度/结束事件改写。
+    // 没有步骤模型的渲染器退化为普通行。
+    default void beginTool(String key, String text) {
+        addToolLine(text, true, false);
+    }
+
+    default void updateTool(String key, String text, String state) {
+        boolean active = "queued".equals(state) || "awaiting_approval".equals(state) || "running".equals(state);
+        addToolLine(text, active, "failed".equals(state) || "recovery_conflict".equals(state));
+    }
+
+    // The step group follows the session's own notion of "still executing": the panel knows how
+    // many calls are open, the renderer only sees individual events.
+    // 步骤组的“执行中”跟随会话的判断：面板知道还有几次调用未结束，渲染器只看到单条事件。
+    default void setStepsRunning(boolean running) {
+    }
+
     void addNotice(String text);
 
     void addErrorMessage(String text);

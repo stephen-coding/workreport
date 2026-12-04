@@ -269,6 +269,64 @@ public final class ChatView extends JPanel implements TranscriptView {
         });
     }
 
+    // One structured step per call: the start event creates it, the end event rewrites it.
+    // 每次调用一条结构化步骤：开始事件创建，结束事件改写同一条。
+    @Override
+    public void beginTool(String key, String text) {
+        runOnEdt(() -> {
+            finishAssistantInternal();
+            if (text == null || text.isEmpty()) {
+                return;
+            }
+            if (steps == null || steps.getParent() != content) {
+                steps = new StepGroupView();
+                appendRow(steps);
+            }
+            steps.begin(key, text);
+            steps.setRunning(true);
+            followTail();
+        });
+    }
+
+    // Progress and end events update the same entry; when answer text broke the group, the
+    // final state lands as its own line instead of leaving the earlier entry "running".
+    // 进度与结束事件更新同一条；正文打断了分组时，终态单独落一行，不会让前面的条目一直“执行中”。
+    @Override
+    public void updateTool(String key, String text, String state) {
+        runOnEdt(() -> {
+            if (steps != null && steps.update(key, text, state)) {
+                content.revalidate();
+                content.repaint();
+                followTail();
+                return;
+            }
+            finishAssistantInternal();
+            if (text == null || text.isEmpty()) {
+                return;
+            }
+            if (steps == null || steps.getParent() != content) {
+                steps = new StepGroupView();
+                appendRow(steps);
+            }
+            steps.add(text, "failed".equals(state) || "recovery_conflict".equals(state));
+            steps.setRunning(false);
+            followTail();
+        });
+    }
+
+    // The group stays "running" as long as the panel reports open calls; without this the summary
+    // line would keep the busy wording after the last end event updated an existing entry.
+    // 只要面板报告还有未结束的调用，分组就保持“执行中”；否则最后一条结束事件更新已有条目后，
+    // 摘要行会一直停留在忙态措辞。
+    @Override
+    public void setStepsRunning(boolean running) {
+        runOnEdt(() -> {
+            if (steps != null) {
+                steps.setRunning(running);
+            }
+        });
+    }
+
     @Override
     public void addNotice(String text) {
         runOnEdt(() -> {
@@ -359,6 +417,7 @@ public final class ChatView extends JPanel implements TranscriptView {
     private void breakSteps() {
         if (steps != null) {
             steps.setRunning(false);
+            steps.close();
         }
         steps = null;
     }

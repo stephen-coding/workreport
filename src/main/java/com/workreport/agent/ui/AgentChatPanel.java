@@ -1,6 +1,7 @@
 package com.workreport.agent.ui;
 
 import com.google.gson.JsonArray;
+import java.io.IOException;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.intellij.openapi.Disposable;
@@ -19,6 +20,7 @@ import com.intellij.ui.components.JBScrollPane;
 import com.intellij.ui.components.JBTextField;
 import com.intellij.util.ui.UIUtil;
 import com.workreport.agent.AgentBundle;
+import com.workreport.agent.changes.ChangeSummary;
 import com.workreport.agent.rpc.AgentCoreService;
 import com.workreport.agent.rpc.JsonRpcConnection;
 import com.workreport.agent.ui.design.UiMetrics;
@@ -97,6 +99,10 @@ public final class AgentChatPanel extends SimpleToolWindowPanel implements Dispo
         this.project = project;
         this.coreService = AgentCoreService.getInstance(project);
         coreService.setMessageHandler(this::onCoreMessage);
+        // Write syncs refresh the pending-changes strip; the container is the only router of
+        // sessionId -> tab, so the listener lives here instead of in every session.
+        // 写入同步后刷新待处理变更条：会话到标签的路由在容器里，监听器就挂在这里。
+        coreService.setReviewListener(this::onReviewSummary);
         initUI();
         openSession();
         startCoreAsync();
@@ -169,7 +175,8 @@ public final class AgentChatPanel extends SimpleToolWindowPanel implements Dispo
         // 每个标签用唯一后缀而不是计数器：新标签不能意外继承旧会话的历史。
         String sessionId = coreService.sessionId() + "#"
                 + UUID.randomUUID().toString().substring(0, 8);
-        ChatSessionPanel session = new ChatSessionPanel(project, sessionId, "会话 " + number, sessionOwner);
+        ChatSessionPanel session = new ChatSessionPanel(project, sessionId,
+                AgentBundle.message("ui.session.defaultName", number), sessionOwner);
         sessions.put(sessionId, session);
         sessionNumbers.put(sessionId, number);
         cards.add(session, sessionId);
@@ -447,7 +454,8 @@ public final class AgentChatPanel extends SimpleToolWindowPanel implements Dispo
             // 搜索命中显示匹配片段，普通列表显示时间与条数。
             String subtitle = entry.hasSnippet()
                     ? stripTags(entry.snippetHtml)
-                    : formatTime(entry.updatedAt) + " · " + entry.messageCount + " 条消息";
+                    : formatTime(entry.updatedAt) + " · "
+                    + AgentBundle.message("ui.session.messageCount", entry.messageCount);
             rows.add(new PickerPopup.Row(entry.displayTitle(), subtitle, "", "",
                     entry.tooltip(), entry,
                     List.of(new PickerPopup.RowAction(AgentBundle.message("common.delete"), true,
@@ -547,7 +555,9 @@ public final class AgentChatPanel extends SimpleToolWindowPanel implements Dispo
         // "correction" means the user fixed an earlier statement; anything else is a preference.
         // correction 表示纠正了之前的说法，其余都是偏好类候选。
         String sourceLabel() {
-            return "correction".equals(source) ? "纠正" : "偏好";
+            return "correction".equals(source)
+                    ? AgentBundle.message("ui.memory.sourceCorrection")
+                    : AgentBundle.message("ui.memory.sourcePreference");
         }
     }
 
@@ -754,6 +764,7 @@ public final class AgentChatPanel extends SimpleToolWindowPanel implements Dispo
         ApplicationManager.getApplication().executeOnPooledThread(() -> {
             try {
                 JsonRpcConnection conn = coreService.connection();
+                coreService.syncReview(conn, entry.id).get(120, TimeUnit.SECONDS);
                 JsonObject response = conn.request("session/get", params("sessionId", entry.id))
                         .get(20, TimeUnit.SECONDS);
                 JsonObject result = response.has("result") && response.get("result").isJsonObject()
@@ -788,6 +799,11 @@ public final class AgentChatPanel extends SimpleToolWindowPanel implements Dispo
 
     private void deleteHistory(HistoryEntry entry) {
         cancelHistoryPopup();
+        ChatSessionPanel target = sessions.get(entry.id);
+        if (target != null && target.isBusy()) {
+            setStatus(AgentBundle.message("ui.session.busyDelete"));
+            return;
+        }
         int answer = Messages.showYesNoDialog(project,
                 AgentBundle.message("history.delete.message", entry.displayTitle()),
                 AgentBundle.message("history.delete.title"),
@@ -800,8 +816,16 @@ public final class AgentChatPanel extends SimpleToolWindowPanel implements Dispo
             long freed;
             try {
                 JsonRpcConnection conn = coreService.connection();
+                coreService.checkHistoryDeletion(conn, entry.id).get(120, TimeUnit.SECONDS);
+                if (target != null && target.isBusy()) {
+                    throw new IOException(AgentBundle.message("ui.session.busyDelete"));
+                }
                 JsonObject response = conn.request("session/delete", params("sessionId", entry.id))
                         .get(20, TimeUnit.SECONDS);
+                if (!response.has("ok") || !response.get("ok").getAsBoolean()) {
+                    throw new IOException(response.has("error") ? response.get("error").toString()
+                            : AgentBundle.message("ui.session.deleteUnconfirmed"));
+                }
                 JsonObject result = response.has("result") && response.get("result").isJsonObject()
                         ? response.getAsJsonObject("result") : new JsonObject();
                 freed = result.has("freedBytes") && !result.get("freedBytes").isJsonNull()
@@ -873,7 +897,8 @@ public final class AgentChatPanel extends SimpleToolWindowPanel implements Dispo
                 LOG.warn("failed to start agent core", e);
                 setStatus(AgentBundle.message("status.startFailed"));
                 if (active != null) {
-                    active.onCoreMessage("chat/error", errorParams("[系统] Agent Core 启动失败：" + e.getMessage()));
+                    active.onCoreMessage("chat/error", errorParams(
+                            AgentBundle.message("ui.core.startFailed", e.getMessage())));
                 }
             }
         });
@@ -905,8 +930,17 @@ public final class AgentChatPanel extends SimpleToolWindowPanel implements Dispo
         if (taskId.isEmpty()) {
             // Global events (no task yet): core/hello and friends.
             // 全局事件（还没有任务）：例如 core/hello。
-            if ("core/hello".equals(method)) {
-                setStatus(AgentBundle.message("status.ready"));
+            if ("changes/error".equals(method)) {
+                SwingUtilities.invokeLater(() -> {
+                    ChatSessionPanel session = sessions.get(string(params, "sessionId"));
+                    if (session != null) { session.onCoreMessage(method, params); }
+                    else { setStatus(string(params, "message")); }
+                });
+            } else if ("core/hello".equals(method)) {
+                boolean reviewSupported = params.has("capabilities") && params.get("capabilities").isJsonArray()
+                        && params.getAsJsonArray("capabilities").contains(new com.google.gson.JsonPrimitive("change-review-v1"));
+                setStatus(reviewSupported ? AgentBundle.message("status.ready")
+                        : AgentBundle.message("status.compat"));
                 // The roster is Core-owned, so read it as soon as the Core is up - otherwise the
                 // team button keeps showing a stale "off" until the tool window is reopened.
                 // VS Code does the same in its core/hello branch.
@@ -915,6 +949,18 @@ public final class AgentChatPanel extends SimpleToolWindowPanel implements Dispo
                 ApplicationManager.getApplication().invokeLater(() -> {
                     for (ChatSessionPanel session : sessions.values()) {
                         session.refreshTeamButton();
+                        // A restart changes nothing about the ledger, but the strip may have been
+                        // built from a failed read; one refresh after hello settles it.
+                        // 重启不改账本，但变更条可能来自一次失败读取；hello 后刷新一次。
+                        session.refreshChanges();
+                    }
+                });
+            } else if ("core/disconnected".equals(method)) {
+                SwingUtilities.invokeLater(() -> {
+                    for (ChatSessionPanel session : sessions.values()) {
+                        if (session.isBusy()) {
+                            session.onCoreMessage("chat/error", errorParams(AgentBundle.message("core.disconnected")));
+                        }
                     }
                 });
             } else if ("memory/pendingChanged".equals(method)) {
@@ -945,6 +991,19 @@ public final class AgentChatPanel extends SimpleToolWindowPanel implements Dispo
             return;
         }
         target.onCoreMessage(method, params);
+    }
+
+    // A write sync finished: show the session's ledger in its strip. The callback comes from an
+    // RPC thread, so the routing happens on the EDT and a closed tab is simply dropped.
+    // 写入同步完成：把该会话的账本推给它的变更条。回调来自 RPC 线程，路由放到 EDT，
+    // 已关闭的标签直接丢弃。
+    private void onReviewSummary(String sessionId, ChangeSummary.Summary summary) {
+        ApplicationManager.getApplication().invokeLater(() -> {
+            ChatSessionPanel session = sessions.get(sessionId);
+            if (session != null) {
+                session.applyReviewSummary(summary);
+            }
+        });
     }
 
     // Open the plugin settings page. Model / endpoint / MCP edits reach the running Core through
@@ -1028,6 +1087,7 @@ public final class AgentChatPanel extends SimpleToolWindowPanel implements Dispo
     public void dispose() {
         LOG.info("dispose agent panel (project closing)");
         coreService.setMessageHandler(null);
+        coreService.setReviewListener(null);
         for (ChatSessionPanel session : sessions.values()) {
             session.dispose();
         }
@@ -1043,7 +1103,7 @@ public final class AgentChatPanel extends SimpleToolWindowPanel implements Dispo
         @Override
         public void onTaskBound(ChatSessionPanel session, String taskId) {
             byTask.put(taskId, session);
-            rebuildTabs();
+            SwingUtilities.invokeLater(AgentChatPanel.this::rebuildTabs);
         }
 
         @Override

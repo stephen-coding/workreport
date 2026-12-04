@@ -16,7 +16,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
@@ -25,10 +24,11 @@ import java.util.function.Consumer;
 public final class JsonRpcConnection implements Disposable {
 
     private static final Logger LOG = Logger.getInstance(JsonRpcConnection.class);
-    private static final Gson GSON = new Gson();
+    private static final Gson GSON = new com.google.gson.GsonBuilder().serializeNulls().create();
 
     private final CoreProcess process;
-    private final Map<String, CompletableFuture<JsonObject>> pending = new ConcurrentHashMap<>();
+    private final RpcPending<JsonObject> pending = new RpcPending<>();
+    private final CompletableFuture<JsonObject> hello = new CompletableFuture<>();
     private final List<Consumer<JsonObject>> notificationHandlers = new CopyOnWriteArrayList<>();
 
     private volatile boolean running = true;
@@ -40,6 +40,14 @@ public final class JsonRpcConnection implements Disposable {
 
     public void addNotificationHandler(@NotNull Consumer<JsonObject> handler) {
         notificationHandlers.add(handler);
+    }
+
+    public void addCloseHandler(Runnable handler) { pending.addCloseHandler(handler); }
+
+    private void closed() {
+        running = false;
+        pending.close(new IOException("Agent Core 连接已关闭"));
+        hello.completeExceptionally(new IOException("Agent Core 连接已关闭"));
     }
 
     public void start() {
@@ -71,15 +79,17 @@ public final class JsonRpcConnection implements Disposable {
                 LOG.warn("agent core stream closed", e);
             }
         } finally {
-            for (CompletableFuture<JsonObject> future : pending.values()) {
-                future.completeExceptionally(new IOException("agent core connection closed"));
-            }
-            pending.clear();
+            closed();
         }
     }
 
     private void dispatch(@NotNull JsonObject message) {
+        if (pending.isClosed()) { return; }
         if (message.has("method")) {
+            if ("core/hello".equals(message.get("method").getAsString())) {
+                hello.complete(message.has("params") && message.get("params").isJsonObject()
+                        ? message.getAsJsonObject("params").deepCopy() : new JsonObject());
+            }
             for (Consumer<JsonObject> handler : notificationHandlers) {
                 try {
                     handler.accept(message);
@@ -91,23 +101,26 @@ public final class JsonRpcConnection implements Disposable {
         }
         if (message.has("id")) {
             String id = message.get("id").getAsString();
-            CompletableFuture<JsonObject> future = pending.remove(id);
-            if (future != null) {
-                future.complete(message);
-            }
+            pending.complete(id, message);
         }
+    }
+
+    public CompletableFuture<JsonObject> coreHello() {
+        if (!isAlive()) { return CompletableFuture.failedFuture(new IOException("Agent Core 连接已关闭")); }
+        return hello.copy().orTimeout(10, java.util.concurrent.TimeUnit.SECONDS);
     }
 
     public CompletableFuture<JsonObject> request(@NotNull String method, @NotNull Map<String, Object> params) {
         String id = UUID.randomUUID().toString();
-        CompletableFuture<JsonObject> future = new CompletableFuture<>();
-        pending.put(id, future);
-
         Map<String, Object> payload = new HashMap<>();
         payload.put("id", id);
         payload.put("method", method);
         payload.put("params", params);
-        process.writeLine(GSON.toJson(payload));
+        String line;
+        try { line = GSON.toJson(payload); }
+        catch (RuntimeException error) { return CompletableFuture.failedFuture(error); }
+        CompletableFuture<JsonObject> future = pending.register(id);
+        if (!future.isDone()) { write(line); }
         return future;
     }
 
@@ -115,23 +128,34 @@ public final class JsonRpcConnection implements Disposable {
         Map<String, Object> payload = new HashMap<>();
         payload.put("method", method);
         payload.put("params", params);
-        process.writeLine(GSON.toJson(payload));
+        write(GSON.toJson(payload));
+    }
+
+    private void write(String line) {
+        if (pending.isClosed()) { return; }
+        if (!process.writeLine(line)) {
+            closed();
+            // 不在 RPC 回调线程等待进程退出；先撤回队列并结束等待请求。
+            Thread cleanup = new Thread(process::dispose, "agent-core-write-failure");
+            cleanup.setDaemon(true);
+            cleanup.start();
+        }
     }
 
     public boolean isAlive() {
-        return running && process.isAlive();
+        return running && !pending.isClosed() && process.isAlive();
     }
 
     @Override
     public void dispose() {
-        running = false;
-        if (readerThread != null) {
+        closed();
+        process.dispose();
+        if (readerThread != null && readerThread != Thread.currentThread()) {
             try {
                 readerThread.join(1000);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
         }
-        process.dispose();
     }
 }

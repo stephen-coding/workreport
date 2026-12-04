@@ -139,7 +139,7 @@ public final class ClassicTranscript extends JPanel implements TranscriptView {
     public void addNotice(String text) {
         runOnEdt(() -> {
             finishAssistantInternal();
-            list.add(new StatusRow("[提示] " + text, HINT_TEXT, true));
+            list.add(new StatusRow(AgentBundle.message("ui.hint.prefix") + " " + text, HINT_TEXT, true));
             relayoutAndScroll(true);
         });
     }

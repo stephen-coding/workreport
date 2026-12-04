@@ -54,6 +54,7 @@ public final class ToolCallCard extends ChatRowView {
     // null = still waiting for the user, otherwise the answer that was already sent.
     // null 表示还没答复，否则是已经发出的答案。
     private Boolean decision;
+    private boolean withdrawn;
     private int hoverButton;
 
     public ToolCallCard(String server, String tool, String args) {
@@ -89,6 +90,13 @@ public final class ToolCallCard extends ChatRowView {
     // 用户答复时回调一次：true 允许，false 拒绝。
     public void setDecisionHandler(Consumer<Boolean> handler) {
         decisionHandler = handler;
+    }
+
+    public void withdraw() {
+        if (decision != null) { return; }
+        withdrawn = true;
+        decision = false;
+        contentChanged();
     }
 
     public boolean isDecided() {
@@ -283,7 +291,8 @@ public final class ToolCallCard extends ChatRowView {
         if (decision != null) {
             // Answered: swap the buttons for the verdict so the card keeps a record.
             // 已答复：按钮换成结论文字，卡片上留下记录。
-            String text = AgentBundle.message(decision ? "ui.confirm.allowed" : "ui.confirm.rejected");
+            String text = AgentBundle.message(withdrawn ? "ui.ask.withdrawn"
+                    : decision ? "ui.confirm.allowed" : "ui.confirm.rejected");
             g2.setColor(decision ? UiTheme.OK : UiTheme.ERROR);
             int baseline = allowArea.y + (buttonHeight - metrics.getHeight()) / 2 + metrics.getAscent();
             g2.drawString(text, width - padX - metrics.stringWidth(text), baseline);

@@ -1,7 +1,10 @@
 package com.workreport.agent.tools;
 
+import com.workreport.agent.changes.ChangeModel.ChangeException;
+
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.CharsetDecoder;
@@ -10,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 // Decodes text files without assuming UTF-8: a BOM wins (UTF-8 / UTF-16 LE / BE),
@@ -39,6 +43,12 @@ public final class FileText {
 
         public String text() {
             return text;
+        }
+
+        public String charsetName() { return charset.name(); }
+        public String bomHex() {
+            return !bom ? "" : StandardCharsets.UTF_16LE.equals(charset) ? "fffe"
+                    : StandardCharsets.UTF_16BE.equals(charset) ? "feff" : "efbbbf";
         }
 
         // Human readable encoding name, e.g. "UTF-16LE" or "UTF-8 (BOM)".
@@ -88,13 +98,43 @@ public final class FileText {
     // Writes with the encoding of the file that was read; new files are UTF-8.
     // 按原编码写回；新文件用 UTF-8。
     public static void write(Path path, String text, Decoded original) throws IOException {
+        Files.write(path, encode(text, original));
+    }
+
+    public static Decoded decodeForEdit(byte[] bytes) throws IOException {
+        if (bytes.length > 4 * 1024 * 1024) { throw new ChangeException("SNAPSHOT_TOO_LARGE", "文件超过 4 MiB。"); }
+        Decoded decoded = decode(bytes);
+        validateText(decoded.text);
+        if (!Arrays.equals(bytes, encode(decoded.text, decoded))) {
+            throw new ChangeException("UNSUPPORTED_ENCODING", "文件不能无损解码，拒绝修改。");
+        }
+        return decoded;
+    }
+
+    public static byte[] encodeForEdit(String text, Decoded original) throws IOException {
+        validateText(text);
+        byte[] bytes = encode(text, original);
+        if (bytes.length > 4 * 1024 * 1024) { throw new ChangeException("SNAPSHOT_TOO_LARGE", "编码后的文件超过 4 MiB。"); }
+        return bytes;
+    }
+
+    private static void validateText(String text) throws ChangeException {
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c <= 8 || c == 11 || (c >= 14 && c <= 31)) {
+                throw new ChangeException("BINARY_FILE", "不支持对二进制内容使用文本编辑工具。");
+            }
+        }
+    }
+
+    public static byte[] encode(String text, Decoded original) throws CharacterCodingException {
         Charset charset = original == null ? StandardCharsets.UTF_8 : original.charset;
         boolean bom = original != null && original.bom;
-        byte[] body = text.getBytes(charset);
-        if (!bom) {
-            Files.write(path, body);
-            return;
-        }
+        ByteBuffer encoded = charset.newEncoder().onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT).encode(CharBuffer.wrap(text));
+        byte[] body = new byte[encoded.remaining()];
+        encoded.get(body);
+        if (!bom) { return body; }
         byte[] head = StandardCharsets.UTF_16BE.equals(charset)
                 ? new byte[]{(byte) 0xFE, (byte) 0xFF}
                 : StandardCharsets.UTF_16LE.equals(charset)
@@ -103,7 +143,7 @@ public final class FileText {
         byte[] out = new byte[head.length + body.length];
         System.arraycopy(head, 0, out, 0, head.length);
         System.arraycopy(body, 0, out, head.length, body.length);
-        Files.write(path, out);
+        return out;
     }
 
     // Splits like Files.readAllLines: no terminators, trailing newline adds no line.

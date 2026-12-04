@@ -1,11 +1,11 @@
 package com.workreport.agent.ui;
 
-import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.ui.DialogWrapper;
 import com.intellij.ui.components.JBLabel;
 import com.intellij.ui.components.JBScrollPane;
 import com.intellij.ui.components.JBTextArea;
+import com.workreport.agent.AgentBundle;
 import org.jetbrains.annotations.Nullable;
 
 import javax.swing.JComponent;
@@ -26,9 +26,8 @@ public final class CommandConfirmCard {
     // Blocking on purpose: called from a pooled thread, shows the dialog on the EDT.
     // 有意阻塞：在后台线程调用，切到 EDT 展示对话框。
     public static boolean confirm(Project project, String command, Path cwd) {
-        boolean[] accepted = {false};
-        ApplicationManager.getApplication().invokeAndWait(() -> {
-            JBLabel hint = new JBLabel("Agent 请求执行以下命令；允许后才会运行。");
+        return CancellableConfirmation.show(() -> {
+            JBLabel hint = new JBLabel(AgentBundle.message("confirm.command.hint"));
             hint.setForeground(Color.GRAY);
             hint.setFont(hint.getFont().deriveFont(Font.ITALIC, 11f));
             DialogWrapper dialog = new DialogWrapper(project, false) {
@@ -36,9 +35,9 @@ public final class CommandConfirmCard {
 
                 {
                     init();
-                    setTitle("确认执行命令");
-                    setOKButtonText("执行");
-                    setCancelButtonText("跳过");
+                    setTitle(AgentBundle.message("confirm.command.title"));
+                    setOKButtonText(AgentBundle.message("confirm.command.run"));
+                    setCancelButtonText(AgentBundle.message("confirm.command.skip"));
                 }
 
                 @Override
@@ -49,14 +48,13 @@ public final class CommandConfirmCard {
                     JBScrollPane scroll = new JBScrollPane(area);
                     scroll.setPreferredSize(new Dimension(720, 160));
                     JPanel panel = new JPanel(new BorderLayout(0, 8));
-                    panel.add(new JBLabel("工作目录: " + cwd), BorderLayout.NORTH);
+                    panel.add(new JBLabel(AgentBundle.message("confirm.command.cwd", cwd)), BorderLayout.NORTH);
                     panel.add(scroll, BorderLayout.CENTER);
                     panel.add(hint, BorderLayout.SOUTH);
                     return panel;
                 }
             };
-            accepted[0] = dialog.showAndGet();
+            return dialog;
         });
-        return accepted[0];
     }
 }

@@ -11,7 +11,9 @@ import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.geom.RoundRectangle2D;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 // Several consecutive tool / sub-agent lines folded into one collapsible step block.
 // Collapsed it is a single line ("3 步 · 完成"); expanded it is a timeline. This replaces the wall
@@ -20,7 +22,29 @@ import java.util.List;
 // 取代过去刷屏的灰色文本行。
 public final class StepGroupView extends ChatRowView {
 
-    private final List<String> items = new ArrayList<>();
+    // One entry per call: the start event creates it, progress and end update the same entry,
+    // so two log lines never count as two steps. `state` is the structured lifecycle state;
+    // null means a plain sub-agent line.
+    // 每次调用一条：开始事件创建，进度/结束更新同一条，两条日志不会算成两步。
+    // state 是结构化生命周期状态；null 表示普通子代理行。
+    private static final class Step {
+        final String key;
+        String text;
+        String state;
+
+        Step(String key, String text, String state) {
+            this.key = key;
+            this.text = text;
+            this.state = state;
+        }
+
+        boolean failed() {
+            return "failed".equals(state) || "recovery_conflict".equals(state);
+        }
+    }
+
+    private final List<Step> items = new ArrayList<>();
+    private final Map<String, Integer> index = new HashMap<>();
     private final List<InlineLayout> layouts = new ArrayList<>();
 
     private final int pad = UiMetrics.scale(8);
@@ -37,7 +61,7 @@ public final class StepGroupView extends ChatRowView {
     public StepGroupView() {
         super(1d, false);
         setOpaque(false);
-        TextCopy.install(this, () -> String.join("\n", items));
+        TextCopy.install(this, this::plainText);
         installMouse();
     }
 
@@ -52,12 +76,101 @@ public final class StepGroupView extends ChatRowView {
         if (line == null || line.isEmpty()) {
             return;
         }
-        items.add(line);
+        items.add(new Step("line:" + items.size(), line, failed ? "failed" : null));
         if (failed) {
             failedCount++;
         }
         layouts.clear();
         contentChanged();
+    }
+
+    // Start (or restart) the entry of one call. A key seen again is the same call, never a new step.
+    // 开始（或重新开始）一次调用的条目；同一个 key 再次出现仍是同一条，不新增步骤。
+    public void begin(String key, String text) {
+        Step step = find(key);
+        if (step == null) {
+            step = new Step(key, text, "running");
+            index.put(key, items.size());
+            items.add(step);
+        } else {
+            step.text = text;
+            step.state = "running";
+        }
+        layouts.clear();
+        contentChanged();
+    }
+
+    // Move the entry of one call to a terminal or waiting state; false when this group no
+    // longer holds the call (the answer text broke the group), so the caller appends a line.
+    // 把一次调用更新到结束或等待状态；返回 false 表示本组已不含该调用（正文打断了分组）。
+    public boolean update(String key, String text, String state) {
+        Step step = find(key);
+        if (step == null) {
+            return false;
+        }
+        if (step.failed() && !isFailedState(state)) {
+            failedCount--;
+        } else if (!step.failed() && isFailedState(state)) {
+            failedCount++;
+        }
+        step.text = text == null || text.isEmpty() ? step.text : text;
+        step.state = state;
+        layouts.clear();
+        contentChanged();
+        return true;
+    }
+
+    // The group was broken (answer text began): calls still running keep their text but lose
+    // the "running" marker, since their end event will land in a later group.
+    // 分组被打断（正文开始）：仍在运行的调用保留文字，但去掉“执行中”，其结束事件会落到后续分组。
+    public void close() {
+        for (Step step : items) {
+            if ("running".equals(step.state) || "queued".equals(step.state) || "awaiting_approval".equals(step.state)) {
+                step.state = null;
+            }
+        }
+        layouts.clear();
+        contentChanged();
+    }
+
+    private static boolean isFailedState(String state) {
+        return "failed".equals(state) || "recovery_conflict".equals(state);
+    }
+
+    private Step find(String key) {
+        Integer at = key == null ? null : index.get(key);
+        return at == null || at >= items.size() ? null : items.get(at);
+    }
+
+    private String plainText() {
+        StringBuilder out = new StringBuilder();
+        for (Step step : items) {
+            if (out.length() > 0) {
+                out.append('\n');
+            }
+            out.append(line(step));
+        }
+        return out.toString();
+    }
+
+    // Action text plus its localized state; technical tool names stay in the text itself.
+    // 动作文字加本地化状态；技术工具名保留在文字里。
+    private static String line(Step step) {
+        String label = step.state == null ? "" : stateLabel(step.state);
+        return label.isEmpty() ? step.text : step.text + " · " + label;
+    }
+
+    private static String stateLabel(String state) {
+        return switch (state) {
+            case "queued" -> AgentBundle.message("step.queued");
+            case "awaiting_approval" -> AgentBundle.message("step.awaiting");
+            case "running" -> AgentBundle.message("step.running");
+            case "succeeded", "applied" -> AgentBundle.message("step.done");
+            case "failed", "recovery_conflict" -> AgentBundle.message("step.failed");
+            case "cancelled", "not_executed" -> AgentBundle.message("step.cancelled");
+            case "unknown" -> AgentBundle.message("step.unknown");
+            default -> "";
+        };
     }
 
     // Named `count` on purpose: `size()` is already taken by Component and returns a Dimension.
@@ -104,8 +217,8 @@ public final class StepGroupView extends ChatRowView {
             return;
         }
         int textWidth = Math.max(40, width - dotColumn - pad);
-        for (String item : items) {
-            InlineLayout layout = new InlineLayout(List.of(InlineSpan.plain(item)), UiTheme.small(), false);
+        for (Step item : items) {
+            InlineLayout layout = new InlineLayout(List.of(InlineSpan.plain(line(item))), UiTheme.small(), false);
             layout.measure(textWidth);
             layouts.add(layout);
         }

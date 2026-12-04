@@ -3,10 +3,18 @@ package com.workreport.agent.rpc;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.intellij.DynamicBundle;
 import com.intellij.openapi.Disposable;
 import com.intellij.openapi.components.Service;
 import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.project.Project;
+import com.workreport.agent.tools.ToolDispatcher;
+import com.workreport.agent.changes.ChangeReview;
+import com.workreport.agent.changes.ChangeSummary;
+import com.workreport.agent.changes.ChangeSync;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import com.workreport.plugin.settings.ModelEndpoints;
 import com.workreport.plugin.settings.ModelProfile;
 import com.workreport.plugin.settings.ModelProfiles;
@@ -20,6 +28,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.function.Consumer;
 
@@ -33,14 +42,22 @@ public final class AgentCoreService implements Disposable {
 
     private final Project project;
     private final Object lock = new Object();
+    private final ToolDispatcher toolDispatcher;
+    private final Map<JsonRpcConnection, ChangeSync> reviewSyncs = new ConcurrentHashMap<>();
 
     private CoreProcess coreProcess;
-    private JsonRpcConnection connection;
+    private volatile JsonRpcConnection connection;
     private volatile Consumer<JsonObject> messageHandler;
+    // Pushed to the chat tab after every write sync so the pending-changes strip stays current
+    // without the UI having to poll the ledger.
+    // 每次写入同步后推给会话标签，待处理变更条因此不用自己轮询账本。
+    private volatile java.util.function.BiConsumer<String, ChangeSummary.Summary> reviewListener;
     private volatile boolean disposed;
 
     public AgentCoreService(Project project) {
         this.project = project;
+        this.toolDispatcher = new ToolDispatcher(project, dataDir());
+        this.toolDispatcher.setReviewSync((session, owner) -> refreshReview(owner, session));
     }
 
     public static AgentCoreService getInstance(@NotNull Project project) {
@@ -61,6 +78,13 @@ public final class AgentCoreService implements Disposable {
         this.messageHandler = handler;
     }
 
+    // The chat panel registers here so a write sync can refresh its pending-changes strip.
+    // 会话面板在此注册：写入同步完成后刷新待处理变更条。
+    public void setReviewListener(
+            @Nullable java.util.function.BiConsumer<String, ChangeSummary.Summary> listener) {
+        this.reviewListener = listener;
+    }
+
     public @Nullable JsonRpcConnection connectionOrNull() {
         JsonRpcConnection current = connection;
         return current != null && current.isAlive() ? current : null;
@@ -75,6 +99,11 @@ public final class AgentCoreService implements Disposable {
             }
             if (connection != null && connection.isAlive()) {
                 return connection;
+            }
+            if (connection != null) {
+                toolDispatcher.disconnect(connection);
+                connection.dispose();
+                connection = null;
             }
             ReportSettingsState state = ReportSettingsState.getInstance();
             Path coreExe = PythonLocator.locateCoreExe(state.coreExePath);
@@ -94,10 +123,22 @@ public final class AgentCoreService implements Disposable {
                 coreProcess.start(python, coreHome, sessionId(), dataDir());
             }
             connection = new JsonRpcConnection(coreProcess);
-            connection.addNotificationHandler(this::dispatch);
-            connection.start();
+            JsonRpcConnection owner = connection;
+            connection.addNotificationHandler(message -> dispatch(owner, message));
+            connection.addCloseHandler(() -> {
+                toolDispatcher.disconnect(owner);
+                // The capability belongs to the process that just died: until the next hello the
+                // write path must fall back to the preview confirmation.
+                // 能力属于刚退出的进程：下次 hello 之前写入退回预览确认。
+                toolDispatcher.setReviewSupported(false);
+                reviewSyncs.remove(owner);
+                JsonObject event = new JsonObject();
+                event.addProperty("method", "core/disconnected");
+                dispatch(owner, event);
+            });
             sendIdeHello(connection);
             pushSettings(connection);
+            connection.start();
             return connection;
         }
     }
@@ -107,6 +148,8 @@ public final class AgentCoreService implements Disposable {
     public void restart() {
         synchronized (lock) {
             if (connection != null) {
+                toolDispatcher.disconnect(connection);
+                toolDispatcher.setReviewSupported(false);
                 connection.dispose();
                 connection = null;
             }
@@ -148,6 +191,15 @@ public final class AgentCoreService implements Disposable {
         // Team switch: empty string means "no team", which the Core treats as the 3.3.0 default.
         // 团队开关：空串表示不启用，也是 Core 3.3.0 的默认值。
         settings.put("active_team", state.activeTeam == null ? "" : state.activeTeam);
+        // Edit review mode: the Core mirrors it in every tool/invoke so the Shell can decide
+        // between previewing a write and landing it into the change ledger.
+        // 编辑审阅模式：Core 在每次 tool/invoke 里回传，Shell 据此决定预览还是落盘记账。
+        settings.put("edit_review_mode", state.editReviewMode);
+        // Answer language: auto follows the user's wording and falls back to the IDE locale, so
+        // one rule keeps the main agent, every subagent and every team member in one language.
+        // 回答语言：auto 跟随用户措辞并以 IDE 语言兜底；主代理/子代理/团队成员因此使用同一种语言。
+        settings.put("response_language", state.responseLanguage);
+        settings.put("ui_locale", uiLocale());
         // Empty allowlist means "use the Core's built-in defaults".
         // 白名单留空时下空数组，Core 会回退到内置默认值。
         settings.put("command_allowlist", splitAllowlist(state.commandAllowlist));
@@ -162,7 +214,108 @@ public final class AgentCoreService implements Disposable {
         conn.notify("settings/update", settings);
     }
 
-    private void dispatch(@NotNull JsonObject message) {
+    public CompletableFuture<ChangeSummary.Summary> syncReview(JsonRpcConnection owner, String session) {
+        return owner.coreHello().thenComposeAsync(hello -> {
+            checkOwner(owner);
+            boolean supported = hello.has("capabilities") && hello.get("capabilities").isJsonArray()
+                    && hello.getAsJsonArray("capabilities").contains(new com.google.gson.JsonPrimitive(ChangeSummary.CAPABILITY));
+            toolDispatcher.setReviewSupported(supported);
+            if (!supported) {
+                return toolDispatcher.reviewSummary(session).thenApply(summary -> { checkOwner(owner); return summary; });
+            }
+            ChangeSync sync = reviewSyncs.computeIfAbsent(owner, conn -> new ChangeSync(toolDispatcher::reviewSummary,
+                    page -> conn.request("changes/snapshot", ChangeSync.params(page)),
+                    () -> !disposed && connection == conn && conn.isAlive()));
+            return sync.sync(session);
+        });
+    }
+
+    public CompletableFuture<Void> checkHistoryDeletion(JsonRpcConnection owner, String session) {
+        if (toolDispatcher.hasPending(session)) { return CompletableFuture.failedFuture(new IOException("会话工具尚未结束，不能删除。")); }
+        return syncReview(owner, session).thenAccept(summary -> {
+            checkOwner(owner);
+            if (toolDispatcher.hasPending(session) || ChangeSync.hasPending(summary)) {
+                throw new CompletionException(new IOException("会话有待处理或待核对的文件变更，请先处理；本地快照仍保留。"));
+            }
+        });
+    }
+
+    private void checkOwner(JsonRpcConnection owner) {
+        if (disposed || connection != owner || !owner.isAlive()) {
+            throw new CompletionException(new IOException("摘要所属连接已失效，请重新核对。"));
+        }
+    }
+
+    // Summary of one chat session's ledger, for the pending-changes strip. A live connection
+    // negotiates the paged sync; without one the local snapshot is read directly.
+    // 单个会话的账本摘要，供待处理变更条使用；有连接走分页同步，无连接直接读本地快照。
+    public CompletableFuture<ChangeSummary.Summary> reviewSummary(String session) {
+        JsonRpcConnection current = connectionOrNull();
+        return current == null ? toolDispatcher.reviewSummary(session) : syncReview(current, session);
+    }
+
+    public CompletableFuture<ChangeReview.Result> reviewChanges(ChangeReview.Request request,
+                                                               java.util.function.Predicate<String> sessionBusy,
+                                                               ChangeReview.Confirmation confirmCurrent) {
+        return toolDispatcher.reviewChanges(request, sessionBusy, confirmCurrent);
+    }
+
+    public CompletableFuture<ToolDispatcher.DiffSnapshots> changeDiff(String sessionId, String changeId) {
+        return toolDispatcher.changeDiff(sessionId, changeId);
+    }
+
+    // Whether the current Core advertised change-review-v1; after_apply must not write silently
+    // when it did not, otherwise nothing is left to undo.
+    // 当前 Core 是否声明了 change-review-v1：没有声明时 after_apply 不能静默落盘。
+    public boolean isReviewSupported() {
+        return toolDispatcher.isReviewSupported();
+    }
+
+    private void refreshReview(JsonRpcConnection owner, String session) {
+        syncReview(owner, session).thenAccept(summary -> {
+            // A stale connection's summary must not reach the UI, but that is not an error worth
+            // a changes/error notice, so the owner check is repeated inline instead of throwing.
+            // 旧连接的摘要不能进 UI，但这不算错误，因此这里内联判断而不抛异常。
+            if (disposed || connection != owner || !owner.isAlive()) { return; }
+            java.util.function.BiConsumer<String, ChangeSummary.Summary> listener = reviewListener;
+            if (listener != null) { listener.accept(session, summary); }
+        }).exceptionally(error -> {
+            LOG.warn("变更摘要同步失败；本地快照仍保留", error);
+            JsonObject event = new JsonObject(), params = new JsonObject();
+            params.addProperty("sessionId", session);
+            params.addProperty("message", "变更摘要核对失败：" + error.getMessage() + "；下次发送前将重新核对，本地快照仍保留。");
+            event.addProperty("method", "changes/error"); event.add("params", params);
+            dispatch(owner, event);
+            return null;
+        });
+    }
+
+    public void cancelTools(String taskId) {
+        JsonRpcConnection current = connectionOrNull();
+        if (current == null) { return; }
+        cancelTools(current, taskId);
+    }
+
+    public void cancelTools(JsonRpcConnection owner, String taskId) {
+        JsonObject params = new JsonObject();
+        params.addProperty("taskId", taskId);
+        toolDispatcher.cancel(params, owner);
+    }
+
+    private void dispatch(JsonRpcConnection owner, @NotNull JsonObject message) {
+        if (connection != owner || disposed) { return; }
+        String method = message.has("method") ? message.get("method").getAsString() : "";
+        JsonObject params = message.has("params") && message.get("params").isJsonObject()
+                ? message.getAsJsonObject("params") : new JsonObject();
+        if ("core/hello".equals(method)) { refreshReview(owner, sessionId()); }
+        if ("tool/invoke".equals(method)) {
+            toolDispatcher.onToolInvoke(params, owner);
+            return;
+        }
+        if ("tool/cancel".equals(method)) {
+            toolDispatcher.cancel(params, owner);
+            return;
+        }
         Consumer<JsonObject> handler = messageHandler;
         if (handler == null) {
             return;
@@ -184,8 +337,23 @@ public final class AgentCoreService implements Disposable {
         // back to one diff confirmation per write instead of one card per phase.
         // 本 Shell 能渲染的可选通知；列出 "ask-user" 后 Core 才会发提问。
         // "team" 决定预审卡：不声明时 Core 退化为每次写入单独确认，而不是每阶段一张卡。
-        hello.put("capabilities", List.of("ask-user", "team"));
+        hello.put("capabilities", List.of("ask-user", "team", "tool-lifecycle-v2", ChangeSummary.CAPABILITY));
         conn.notify("ide/hello", hello);
+    }
+
+    // IDE message locale (language packs), falling back to the JVM default on older builds.
+    // 界面语言取自 IDE 的消息语言（语言包），旧版本回退到 JVM 默认值。
+    private static String uiLocale() {
+        try {
+            Locale locale = DynamicBundle.getLocale();
+            if (locale != null) {
+                return locale.toLanguageTag();
+            }
+        } catch (Throwable ignored) {
+            // No message-locale API on this IDE; the JVM default is close enough.
+            // 该 IDE 没有消息语言 API，使用 JVM 默认值即可。
+        }
+        return Locale.getDefault().toLanguageTag();
     }
 
     private static List<String> splitAllowlist(String text) {
@@ -223,6 +391,8 @@ public final class AgentCoreService implements Disposable {
     public void dispose() {
         disposed = true;
         messageHandler = null;
+        reviewListener = null;
         restart();
+        toolDispatcher.dispose();
     }
 }

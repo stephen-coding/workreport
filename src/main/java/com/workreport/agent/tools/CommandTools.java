@@ -4,14 +4,11 @@ import com.google.gson.JsonObject;
 import com.intellij.openapi.project.Project;
 import com.workreport.agent.ui.CommandConfirmCard;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
 
 // run_command: execute one shell command inside the project and return its output.
 // The Core decides whether a prompt is needed (allowlist) or the call is refused;
@@ -26,7 +23,6 @@ public final class CommandTools {
     // 保留尾部：失败堆栈与 BUILD FAILURE 都在输出末尾。
     private static final int MAX_OUTPUT_CHARS = 8000;
     private static final int HEAD_CHARS = 3200;
-    private static final int MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
 
     private final Project project;
     private final FileTools fileTools;
@@ -60,7 +56,7 @@ public final class CommandTools {
         }
         int timeout = timeoutSeconds(args);
         if (needsApproval && !CommandConfirmCard.confirm(project, command, cwd)) {
-            return ToolResult.fail("用户拒绝：未执行命令 " + command);
+            return ToolResult.fail("PERMISSION_DENIED", "not_executed", "用户拒绝：未执行命令 " + command);
         }
         return execute(command, cwd, timeout);
     }
@@ -78,47 +74,30 @@ public final class CommandTools {
     }
 
     private ToolResult execute(String command, Path cwd, int timeoutSec) {
-        Process process;
+        CommandProcess.Result result;
         try {
-            ProcessBuilder builder = new ProcessBuilder(shellLaunch(command));
-            builder.directory(cwd.toFile());
-            builder.redirectErrorStream(true);
-            process = builder.start();
+            result = CommandProcess.run(new ProcessBuilder(shellLaunch(command)).directory(cwd.toFile()),
+                    timeoutSec, ToolExecutionContext.current());
         } catch (IOException e) {
-            return ToolResult.fail("启动失败: " + e.getMessage());
+            return ToolResult.fail("COMMAND_START_FAILED", "not_executed", "启动失败: " + e.getMessage());
         }
-
-        ByteArrayOutputStream captured = new ByteArrayOutputStream();
-        Thread reader = new Thread(() -> drain(process.getInputStream(), captured),
-                "agent-command-reader");
-        reader.setDaemon(true);
-        reader.start();
-
-        boolean finished;
-        try {
-            finished = process.waitFor(timeoutSec, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            process.destroyForcibly();
-            return ToolResult.fail("执行被中断");
+        String output = render(result.output());
+        if (!result.settled()) {
+            return ToolResult.fail("TOOL_RESULT_UNKNOWN", "unknown", "命令停止状态待核对，禁止自动重试。\n" + truncate(output));
         }
-        if (!finished) {
-            process.destroyForcibly();
-            join(reader);
-            String partial = render(captured.toByteArray());
-            return ToolResult.ok("已终止（超时 " + timeoutSec + " 秒）"
-                    + (partial.isEmpty() ? "，无输出" : "\n" + truncate(partial)));
+        if (result.cancelled() || result.timedOut()) {
+            return ToolResult.fail(result.timedOut() ? "TOOL_TIMEOUT" : "CANCELLED", "cancelled",
+                    "命令已停止；停止前产生的文件或外部变化未自动撤销。\n" + truncate(output));
         }
-        join(reader);
-        int exitCode = process.exitValue();
-        String output = render(captured.toByteArray());
+        int exitCode = result.exitCode();
         StringBuilder sb = new StringBuilder();
         sb.append(output.isEmpty() ? "（无输出）" : truncate(output));
         sb.append("\n退出码: ").append(exitCode);
         if (exitCode != 0) {
             sb.append("（命令未成功，请根据上面的输出定位原因）");
         }
-        return ToolResult.ok(sb.toString());
+        return exitCode == 0 ? new ToolResult(true, sb.toString(), null, "succeeded", null)
+                : ToolResult.fail("COMMAND_FAILED", "failed", sb.toString());
     }
 
     // Windows goes through cmd (with UTF-8 code page so Chinese output is readable);
@@ -134,29 +113,6 @@ public final class CommandTools {
 
     private boolean isWindows() {
         return System.getProperty("os.name", "").toLowerCase().contains("win");
-    }
-
-    private void drain(InputStream stream, ByteArrayOutputStream sink) {
-        byte[] buffer = new byte[8192];
-        try (InputStream input = stream) {
-            int read;
-            while ((read = input.read(buffer)) >= 0) {
-                if (sink.size() >= MAX_CAPTURE_BYTES) {
-                    continue;  // keep reading so the child never blocks on a full pipe
-                }
-                sink.write(buffer, 0, Math.min(read, MAX_CAPTURE_BYTES - sink.size()));
-            }
-        } catch (IOException ignored) {
-            // The process was killed: whatever was captured stays useful.
-        }
-    }
-
-    private void join(Thread reader) {
-        try {
-            reader.join(3000);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
     }
 
     private String render(byte[] bytes) {

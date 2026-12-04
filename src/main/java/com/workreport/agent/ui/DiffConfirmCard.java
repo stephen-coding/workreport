@@ -1,10 +1,10 @@
 package com.workreport.agent.ui;
 
-import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.ui.DialogWrapper;
 import com.intellij.ui.components.JBScrollPane;
 import com.intellij.ui.components.JBTextArea;
+import com.workreport.agent.AgentBundle;
 import org.jetbrains.annotations.Nullable;
 
 import javax.swing.JComponent;
@@ -24,9 +24,10 @@ public final class DiffConfirmCard {
     // Blocking on purpose: called from a pooled thread, shows the dialog on the EDT.
     // 有意阻塞：在后台线程调用，切到 EDT 展示对话框。
     public static boolean confirm(Project project, Path path, String before, String after) {
-        boolean[] accepted = {false};
-        ApplicationManager.getApplication().invokeAndWait(() -> {
-            String title = "确认修改: " + path.getFileName();
+        return CancellableConfirmation.show(() -> {
+            boolean deletion = after.isEmpty() && !before.isEmpty();
+            String title = AgentBundle.message(deletion ? "changes.confirm.deleteTitle" : "changes.confirm.title",
+                    path.getFileName());
             DialogWrapper dialog = new DialogWrapper(project, false) {
                 private final JBTextArea area = new JBTextArea(renderDiff(before, after));
 
@@ -45,16 +46,15 @@ public final class DiffConfirmCard {
                     return scroll;
                 }
             };
-            accepted[0] = dialog.showAndGet();
+            return dialog;
         });
-        return accepted[0];
     }
 
     // Compact unified diff: common prefix/suffix are trimmed, the rest is marked.
     // 紧凑 unified diff：去掉公共前后缀，中间部分按行标记增删。
     static String renderDiff(String before, String after) {
         if (before.equals(after)) {
-            return "（内容无变化）";
+            return AgentBundle.message("changes.confirm.noChange");
         }
         String[] oldLines = before.split("\n", -1);
         String[] newLines = after.split("\n", -1);
@@ -89,9 +89,9 @@ public final class DiffConfirmCard {
 
         String text = sb.toString();
         if (before.isEmpty()) {
-            text = "+（新文件）\n" + text;
+            text = AgentBundle.message("changes.confirm.newFile") + "\n" + text;
         } else if (after.isEmpty()) {
-            text = "-（删除文件）\n" + text;
+            text = AgentBundle.message("changes.confirm.deletedFile") + "\n" + text;
         }
 
         String[] rendered = text.split("\n", -1);
@@ -100,7 +100,7 @@ public final class DiffConfirmCard {
             for (int i = 0; i < MAX_DIFF_LINES; i++) {
                 truncated.append(rendered[i]).append('\n');
             }
-            truncated.append("...（diff 过长，已截断，共 ").append(rendered.length).append(" 行）");
+            truncated.append(AgentBundle.message("changes.confirm.truncated", rendered.length));
             return truncated.toString();
         }
         return text;

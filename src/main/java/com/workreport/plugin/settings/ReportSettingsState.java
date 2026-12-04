@@ -6,6 +6,7 @@ import com.intellij.openapi.components.Service;
 import com.intellij.openapi.components.State;
 import com.intellij.openapi.components.Storage;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 // Persistent settings state — API Key is NOT stored here (encrypted via PasswordSafe)
 // 持久化配置状态 — API Key 不在此存储（通过 PasswordSafe 加密存储）
@@ -48,7 +49,30 @@ public final class ReportSettingsState implements PersistentStateComponent<Repor
 
     // Auto mode: apply file edits without the diff confirmation prompt
     // 自动执行：写文件不再弹 diff 确认
+    // Deprecated: only read when migrating an old XML file to editReviewMode.
+    // 已弃用：只在把旧 XML 迁移到 editReviewMode 时读取。
     public boolean autoAcceptEdits = false;
+
+    // Edit review mode: after_apply records the write and offers Diff/Keep/Undo, before_apply keeps
+    // the per-write preview. Deletes always ask in both modes.
+    // 编辑审阅模式：after_apply 先落盘并记账本（Diff/保留/撤销）；before_apply 保留逐次预览。
+    // 两种模式下删除文件都单独确认。
+    public static final String AFTER_APPLY = "after_apply";
+    public static final String BEFORE_APPLY = "before_apply";
+    public String editReviewMode = AFTER_APPLY;
+
+    // One-time notice for users whose old "auto run" flag was migrated to after_apply.
+    // 旧的「自动执行」迁移为 after_apply 后的首次提示标记。
+    public boolean editReviewNoticeShown = false;
+
+    // Answer language: auto follows the user's own wording and falls back to the IDE locale;
+    // zh-CN / en pin it. Code, commands, paths and raw errors are never translated either way.
+    // 回答语言：auto 跟随用户措辞并以界面语言兜底；zh-CN / en 为固定语言。
+    // 无论哪种取值，代码、命令、路径与错误原文都保留原样。
+    public static final String LANGUAGE_AUTO = "auto";
+    public static final String LANGUAGE_ZH = "zh-CN";
+    public static final String LANGUAGE_EN = "en";
+    public String responseLanguage = LANGUAGE_AUTO;
 
     // Active agent team by name; empty means teams are off (the 3.3.0 default).
     // Shell 只负责记住用户选的那个团队；名册与成员能力全在 Core 侧。
@@ -109,6 +133,13 @@ public final class ReportSettingsState implements PersistentStateComponent<Repor
         this.modelProfilesJson = state.modelProfilesJson != null ? state.modelProfilesJson : "";
         this.activeProfile = state.activeProfile != null ? state.activeProfile : "";
         this.autoAcceptEdits = state.autoAcceptEdits;
+        // Older XML files have no editReviewMode: the old flag only meant "do not ask", so the
+        // migration target is after_apply and the panel explains it once.
+        // 旧配置文件没有 editReviewMode：「自动执行」只表示不再确认，因此迁移到 after_apply，
+        // 由面板提示一次迁移说明。
+        this.editReviewMode = BEFORE_APPLY.equals(state.editReviewMode) ? BEFORE_APPLY : AFTER_APPLY;
+        this.editReviewNoticeShown = state.editReviewNoticeShown;
+        this.responseLanguage = normalizeLanguage(state.responseLanguage);
         this.activeTeam = state.activeTeam != null ? state.activeTeam : "";
         this.inlineCompletionEnabled = state.inlineCompletionEnabled;
         this.embeddingModel = state.embeddingModel != null ? state.embeddingModel : "nomic-embed-text";
@@ -121,6 +152,22 @@ public final class ReportSettingsState implements PersistentStateComponent<Repor
         this.temperature = state.temperature > 0 ? state.temperature : 0.2;
         this.maxTokens = state.maxTokens > 0 ? state.maxTokens : 4096;
         this.commandAllowlist = state.commandAllowlist != null ? state.commandAllowlist : "";
+    }
+
+    public boolean isAfterApply() {
+        return !BEFORE_APPLY.equals(editReviewMode);
+    }
+
+    // Old XML files have no responseLanguage and unknown values are not trusted.
+    // 旧配置文件没有 responseLanguage，未知取值也不直接采信。
+    public static String normalizeLanguage(@Nullable String value) {
+        if (LANGUAGE_ZH.equalsIgnoreCase(value)) {
+            return LANGUAGE_ZH;
+        }
+        if (LANGUAGE_EN.equalsIgnoreCase(value)) {
+            return LANGUAGE_EN;
+        }
+        return LANGUAGE_AUTO;
     }
 
     // Reset privacy confirmation when API endpoint changes (require re-confirmation)

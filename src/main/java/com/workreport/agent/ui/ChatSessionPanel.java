@@ -2,6 +2,10 @@ package com.workreport.agent.ui;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.intellij.diff.DiffContentFactory;
+import com.intellij.diff.DiffManager;
+import com.intellij.diff.contents.DiffContent;
+import com.intellij.diff.requests.SimpleDiffRequest;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.editor.Editor;
@@ -11,15 +15,22 @@ import com.intellij.openapi.project.Project;
 import com.intellij.openapi.ui.DialogWrapper;
 import com.intellij.openapi.ui.Messages;
 import com.intellij.openapi.ui.popup.JBPopupFactory;
+import com.intellij.openapi.vfs.LocalFileSystem;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.ui.OnePixelSplitter;
 import com.intellij.ui.components.JBScrollPane;
 import com.intellij.ui.components.JBTextArea;
 import com.workreport.agent.AgentBundle;
+import com.workreport.agent.changes.ChangeModel;
+import com.workreport.agent.changes.ChangeReview;
+import com.workreport.agent.changes.ChangeSummary;
 import com.workreport.agent.rpc.AgentCoreService;
 import com.workreport.agent.rpc.JsonRpcConnection;
+import com.workreport.agent.tools.FileText;
 import com.workreport.agent.tools.ToolDispatcher;
 import com.workreport.agent.ui.chat.AskCard;
+import com.workreport.agent.ui.chat.ChatRowView;
+import com.workreport.agent.ui.chat.BlockListLayout;
 import com.workreport.agent.ui.chat.ToolCallCard;
 import com.workreport.agent.ui.design.UiMetrics;
 import com.workreport.agent.ui.design.UiTheme;
@@ -31,12 +42,15 @@ import org.jetbrains.annotations.Nullable;
 import javax.swing.*;
 import java.awt.*;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 // One chat session: transcript + draggable divider + composer.
 // Each session owns its own Core sessionId and taskId, so several of them can run at once.
@@ -67,15 +81,23 @@ public final class ChatSessionPanel extends JPanel {
     private final String defaultTitle;
     private final Owner owner;
     private final AgentCoreService coreService;
-    private final ToolDispatcher toolDispatcher;
 
     private final ChatTranscript transcript = new ChatTranscript();
     private final TodoStrip todoStrip = new TodoStrip();
+    // Pending-changes strip: one row per file this session touched, with Diff/Keep/Undo.
+    // 待处理变更条：本会话改过的文件逐行展示，提供 Diff / 保留 / 撤销。
+    private final ChangesPanel changesPanel = new ChangesPanel();
     private final StatusRow statusRow = new StatusRow();
     private final OnePixelSplitter conversationSplit;
     private final ChatComposer composer;
 
     private volatile String currentTaskId;
+    private enum SendState { IDLE, STARTING, RUNNING, STOPPING }
+    private final Object taskLock = new Object();
+    private volatile SendState sendState = SendState.IDLE;
+    private volatile boolean disposed;
+    private volatile JsonRpcConnection taskConnection;
+    private final Map<String, DialogWrapper> interactionDialogs = new HashMap<>();
     // Confirmation cards still waiting for an answer, keyed by confirmId.
     // 还在等用户答复的确认卡片，键是 confirmId。
     private final Map<String, ToolCallCard> pendingConfirms = new HashMap<>();
@@ -87,6 +109,13 @@ public final class ChatSessionPanel extends JPanel {
     // 正在执行的工具：时间线要名字与起始时间；并行调用时只要还有一个没完，就仍算“在跑”。
     private final Map<String, ToolTrace> toolTraces = new HashMap<>();
     private int activeSteps;
+    // Keys for tool calls that arrived without an invocation id; beginTool needs a unique key.
+    // 没有 invocationId 的调用需要一个唯一键，步骤组才能定位到条目。
+    private int stepSeq;
+    // Latest ledger summary of this session; review requests need its set revision.
+    // 本会话最新的账本摘要：提交审阅动作时需要它的集合版本号。
+    private ChangeSummary.Summary review;
+    private boolean reviewActionPending;
     private boolean composerSized;
     private String autoTitle;
     private String modelLabel = "";
@@ -107,7 +136,6 @@ public final class ChatSessionPanel extends JPanel {
         this.defaultTitle = defaultTitle;
         this.owner = owner;
         this.coreService = AgentCoreService.getInstance(project);
-        this.toolDispatcher = new ToolDispatcher(project);
         this.conversationSplit = new OnePixelSplitter(true, 0.70f);
         this.composer = new ChatComposer(project, new ComposerListener(), this::applyComposerHeight);
         setOpaque(false);
@@ -135,6 +163,11 @@ public final class ChatSessionPanel extends JPanel {
         top.setMinimumSize(new Dimension(160, 120));
         top.add(todoStrip, BorderLayout.NORTH);
         top.add(transcript, BorderLayout.CENTER);
+        // The pending-changes strip sits between the transcript and the status line, so it is
+        // visible while the agent is still writing.
+        // 待处理变更条夹在对话区与状态行之间，Agent 还在写时就能看到。
+        changesPanel.setListener(new ChangesListener());
+        top.add(changesPanel, BorderLayout.SOUTH);
 
         // The status line moved out of the tool-window header and sits right above the input.
         // 状态行从工具窗口顶部下移到输入区上方。
@@ -152,7 +185,15 @@ public final class ChatSessionPanel extends JPanel {
         setStatus(AgentBundle.message("status.ready"));
         refreshModelCombo();
         refreshTeamButton();
-        composer.setAutoAccept(ReportSettingsState.getInstance().autoAcceptEdits);
+        ReportSettingsState state = ReportSettingsState.getInstance();
+        composer.setEditReviewMode(state.isAfterApply());
+        // Users who had the old "auto run" flag migrated to after_apply get one explanation of
+        // what changed and how to switch back; the flag makes it once per profile.
+        // 旧的「自动执行」迁移为 after_apply 后只说一次：发生了什么、怎么切回。
+        if (state.autoAcceptEdits && !state.editReviewNoticeShown) {
+            state.editReviewNoticeShown = true;
+            setStatus(AgentBundle.message("session.editMode.migrated"));
+        }
     }
 
     // Status text and the meta chip are owned by this panel now.
@@ -194,7 +235,7 @@ public final class ChatSessionPanel extends JPanel {
     }
 
     public boolean isBusy() {
-        return currentTaskId != null;
+        return sendState != SendState.IDLE;
     }
 
     public String taskId() {
@@ -268,7 +309,10 @@ public final class ChatSessionPanel extends JPanel {
                 transcript.finishAssistant();
             }
         }
-        transcript.addHint("以上为历史记录（已保存在本机），可以接着聊。");
+        transcript.addHint(AgentBundle.message("ui.history.replay"));
+        // A reopened session must show the files it still owes; the container has already synced.
+        // 重新打开的历史会话要显示它还没结清的文件；容器此时已完成同步。
+        refreshChanges();
     }
 
     // ------------------------------------------------------------------ models
@@ -283,7 +327,7 @@ public final class ChatSessionPanel extends JPanel {
         }
         String active = ModelProfiles.activeName(state);
         composer.setModels(names, active);
-        composer.setAutoAccept(state.autoAcceptEdits);
+        composer.setEditReviewMode(state.isAfterApply());
         modelLabel = active == null ? "" : active;
         refreshMeta();
     }
@@ -298,10 +342,13 @@ public final class ChatSessionPanel extends JPanel {
         coreService.pushSettings();
     }
 
-    private void setAutoAccept(boolean value) {
+    // Edit mode is a user knob like the model choice: persist it, say what changed, and let the
+    // Core mirror it back on every tool/invoke.
+    // 编辑模式与模型选择一样属于用户配置：持久化、提示后果，并由 Core 在每次调用里回传。
+    private void setEditReviewMode(boolean afterApply) {
         ReportSettingsState state = ReportSettingsState.getInstance();
-        state.autoAcceptEdits = value;
-        setStatus(value ? AgentBundle.message("session.autoOn") : AgentBundle.message("session.autoOff"));
+        state.editReviewMode = afterApply ? ReportSettingsState.AFTER_APPLY : ReportSettingsState.BEFORE_APPLY;
+        setStatus(AgentBundle.message(afterApply ? "session.editMode.after" : "session.editMode.before"));
     }
 
     // ------------------------------------------------------------------ team
@@ -467,7 +514,8 @@ public final class ChatSessionPanel extends JPanel {
     private void showArtifactDialog(String kind, String title, String body) {
         ApplicationManager.getApplication().invokeLater(() -> {
             DialogWrapper dialog = new DialogWrapper(project, false) {
-                private final JBTextArea area = new JBTextArea(body.isEmpty() ? "（空）" : body);
+                private final JBTextArea area = new JBTextArea(body.isEmpty()
+                        ? AgentBundle.message("ui.emptyBody") : body);
 
                 {
                     init();
@@ -495,8 +543,8 @@ public final class ChatSessionPanel extends JPanel {
     // 预填输入框并直接发送（例如日报 action）。
     public void sendPresetMessage(String text) {
         ApplicationManager.getApplication().invokeLater(() -> {
-            if (currentTaskId != null) {
-                transcript.addNotice("当前会话还有任务在跑，请等它结束或点「停止」。");
+            if (disposed || isBusy()) {
+                transcript.addNotice(AgentBundle.message("session.busyNotice"));
                 return;
             }
             composer.setText(text);
@@ -507,8 +555,8 @@ public final class ChatSessionPanel extends JPanel {
     // Send the typed text together with the attached files to the Core.
     // 把输入文本与附件一并发送给 Core；附件正文拼进 message，路径写入 contextSnapshot。
     private void sendMessage(String text, List<Path> attachments) {
-        if (currentTaskId != null) {
-            transcript.addNotice("当前会话还有任务在跑，请等它结束或点「停止」。");
+        if (disposed || isBusy()) {
+            transcript.addNotice(AgentBundle.message("session.busyNotice"));
             return;
         }
         if (text == null) {
@@ -518,12 +566,13 @@ public final class ChatSessionPanel extends JPanel {
         if (text.isEmpty() && attachments.isEmpty()) {
             return;
         }
+        synchronized (taskLock) { sendState = SendState.STARTING; }
         String projectRoot = project.getBasePath();
         List<String> names = new ArrayList<>();
         for (Path path : attachments) {
             names.add(ChatAttachment.displayName(path, projectRoot));
         }
-        transcript.addUserMessage(text.isEmpty() ? "（仅附件）" : text, names);
+        transcript.addUserMessage(text.isEmpty() ? AgentBundle.message("ui.attachmentOnly") : text, names);
         composer.reset();
         updateTitleFrom(text);
         // Start the clock and reset the counters for the meta chip of this turn.
@@ -544,7 +593,7 @@ public final class ChatSessionPanel extends JPanel {
                 ensureStarted();
                 JsonRpcConnection conn = coreService.connectionOrNull();
                 if (conn == null) {
-                    throw new IOException("Agent Core 未就绪");
+                    throw new IOException(AgentBundle.message("ui.coreNotReady"));
                 }
                 // Re-push settings so model/MCP edits apply without restarting the Core.
                 // 重新下发设置，使模型/MCP 修改无需重启 Core 即可生效。
@@ -553,25 +602,40 @@ public final class ChatSessionPanel extends JPanel {
                 params.put("sessionId", sessionId);
                 params.put("message", ChatAttachment.buildPrompt(userText, attachments, projectRoot));
                 params.put("contextSnapshot", buildContextSnapshot(attachments));
+                var summary = coreService.syncReview(conn, sessionId).get(120, TimeUnit.SECONDS);
+                params.put("reviewRevision", summary.revision());
+                synchronized (taskLock) {
+                    if (disposed || sendState == SendState.STOPPING) {
+                        finishTask();
+                        return;
+                    }
+                    taskConnection = conn;
+                }
                 conn.request("chat/start", params).thenAccept(response -> {
                     boolean ok = response.has("ok") && response.get("ok").getAsBoolean();
                     if (ok) {
                         String taskId = response.getAsJsonObject("result").get("taskId").getAsString();
-                        currentTaskId = taskId;
-                        // Index the task before any token can arrive so the container can route it.
-                        // 先登记 taskId，容器后续才能把属于本会话的事件路由过来。
-                        owner.onTaskBound(this, taskId);
+                        boolean cancel;
+                        synchronized (taskLock) {
+                            currentTaskId = taskId;
+                            cancel = disposed || sendState == SendState.STOPPING || !conn.isAlive();
+                            if (!cancel) { sendState = SendState.RUNNING; }
+                            // Index the task before any token can arrive so the container can route it.
+                            // 先登记 taskId，容器后续才能把属于本会话的事件路由过来。
+                            if (!disposed) { owner.onTaskBound(this, taskId); }
+                        }
+                        if (cancel) { cancelTask(conn, taskId, "start-completed-after-stop"); }
                     } else {
                         onChatErrorJson(response);
                     }
                 }).exceptionally(ex -> {
-                    transcript.addErrorMessage("[错误] " + ex.getMessage());
+                    transcript.addErrorMessage(AgentBundle.message("ui.error.prefix") + " " + ex.getMessage());
                     finishTask();
                     return null;
                 });
             } catch (Exception e) {
                 LOG.warn("send failed", e);
-                transcript.addErrorMessage("[错误] " + e.getMessage());
+                transcript.addErrorMessage(AgentBundle.message("ui.error.prefix") + " " + e.getMessage());
                 finishTask();
             }
         });
@@ -592,15 +656,22 @@ public final class ChatSessionPanel extends JPanel {
     // distinction in the log.
     // 记录触发来源：停止按钮、关闭标签、面板释放都走同一条取消路径。
     public void onStop(String source) {
-        String taskId = currentTaskId;
-        JsonRpcConnection conn = coreService.connectionOrNull();
-        if (conn == null || taskId == null) {
-            return;
+        String taskId;
+        JsonRpcConnection conn;
+        synchronized (taskLock) {
+            if (sendState == SendState.IDLE) { return; }
+            sendState = SendState.STOPPING;
+            taskId = currentTaskId;
+            conn = taskConnection;
         }
+        withdrawInteractions();
+        if (conn != null && taskId != null) { cancelTask(conn, taskId, source); }
+    }
+
+    private void cancelTask(JsonRpcConnection conn, String taskId, String source) {
         LOG.info("chat/cancel from " + source + " task=" + taskId);
-        Map<String, Object> params = new HashMap<>();
-        params.put("taskId", taskId);
-        conn.notify("chat/cancel", params);
+        coreService.cancelTools(conn, taskId);
+        if (conn.isAlive()) { conn.notify("chat/cancel", Map.of("taskId", taskId)); }
     }
 
     private Map<String, Object> buildContextSnapshot(List<Path> attachments) {
@@ -631,6 +702,9 @@ public final class ChatSessionPanel extends JPanel {
     // Deliver one Core notification that the container routed to this session.
     // 处理容器按 taskId 路由给本会话的一条 Core 通知。
     void onCoreMessage(String method, JsonObject params) {
+        if (disposed) { return; }
+        String taskId = textOf(params, "taskId");
+        if (!taskId.isEmpty() && !taskId.equals(currentTaskId)) { return; }
         // Core notifications arrive on the RPC reader thread. Everything except stream tokens is
         // cheap, so hop to the EDT once and keep Swing state single-threaded; tokens are batched
         // inside the transcript instead of posting one task per token.
@@ -649,6 +723,10 @@ public final class ChatSessionPanel extends JPanel {
             return;
         }
         switch (method) {
+            case "changes/error": {
+                transcript.addNotice(textOf(params, "message"));
+                break;
+            }
             case "chat/token": {
                 String delta = params.has("delta") ? params.get("delta").getAsString() : "";
                 transcript.appendAssistantToken(delta);
@@ -659,26 +737,24 @@ public final class ChatSessionPanel extends JPanel {
                 transcript.appendReasoningToken(delta);
                 break;
             }
-            case "tool/invoke": {
-                JsonRpcConnection conn = coreService.connectionOrNull();
-                if (conn != null) {
-                    // Writes from parallel sessions are serialized inside the dispatcher.
-                    // 并行会话的文件写在 dispatcher 内部串行排队。
-                    toolDispatcher.onToolInvoke(params, conn, displayTitle(), transcript::addToolLine);
-                }
-                break;
-            }
             case "chat/toolStart": {
                 String toolName = textOf(params, "toolName");
                 JsonObject args = params.has("args") && params.get("args").isJsonObject()
                         ? params.getAsJsonObject("args") : null;
-                emitToolStart(toolName, textOf(params, "toolCallId"), args);
+                emitToolStart(toolName, invocationKey(params), args);
+                break;
+            }
+            case "chat/toolProgress": {
+                // The stage arrives without the tool name, so the label comes from the start event.
+                // 阶段事件不带工具名，文案取自开始事件。
+                emitToolProgress(invocationKey(params), textOf(params, "stage"));
                 break;
             }
             case "chat/toolEnd": {
                 boolean ok = params.has("ok") && params.get("ok").getAsBoolean();
                 String summary = params.has("summary") ? params.get("summary").getAsString() : "";
-                emitToolEnd(textOf(params, "toolCallId"), ok, summary);
+                emitToolEnd(invocationKey(params), ok, textOf(params, "state"),
+                        textOf(params, "errorCode"), summary);
                 break;
             }
             case "chat/subagent": {
@@ -700,16 +776,16 @@ public final class ChatSessionPanel extends JPanel {
                 if ("start".equals(kind)) {
                     String goal = params.has("goal") ? params.get("goal").getAsString() : "";
                     activeSteps++;
-                    String line = "agent " + label + " · start"
+                    String line = AgentBundle.message("ui.agent.start", label)
                             + (goal.isBlank() ? "" : " · " + shorten(goal, 72));
-                    transcript.addToolLine(line, activeSteps > 0, false);
+                    transcript.addToolLine(line, true, false);
                 } else if ("end".equals(kind)) {
                     boolean ok = params.has("ok") && params.get("ok").getAsBoolean();
                     long durationMs = params.has("durationMs") ? params.get("durationMs").getAsLong() : 0L;
                     String summary = params.has("summary") ? params.get("summary").getAsString() : "";
                     activeSteps = Math.max(0, activeSteps - 1);
-                    StringBuilder line = new StringBuilder("agent ").append(label)
-                            .append(ok ? " · done" : " · failed");
+                    StringBuilder line = new StringBuilder(AgentBundle.message(
+                            ok ? "ui.agent.done" : "ui.agent.failed", label));
                     if (durationMs > 0) {
                         line.append(" · ").append(seconds(durationMs));
                     }
@@ -718,6 +794,7 @@ public final class ChatSessionPanel extends JPanel {
                     }
                     transcript.addToolLine(line.toString(), activeSteps > 0, !ok);
                 }
+                transcript.setStepsRunning(activeSteps > 0);
                 break;
             }
             case "chat/artifact": {
@@ -742,10 +819,17 @@ public final class ChatSessionPanel extends JPanel {
                 todoStrip.setItems(parseTodos(params));
                 break;
             case "agent/confirm":
-                handleConfirm(params);
+                if (sendState != SendState.STOPPING) { handleConfirm(params); }
                 break;
+            case "agent/confirmWithdraw": {
+                String id = textOf(params, "confirmId");
+                ToolCallCard card = pendingConfirms.remove(id);
+                if (card != null) { card.withdraw(); }
+                closeInteraction(id);
+                break;
+            }
             case "ask/user":
-                handleAsk(params);
+                if (sendState != SendState.STOPPING) { handleAsk(params); }
                 break;
             case "ask/withdraw": {
                 String askId = params.has("askId") ? params.get("askId").getAsString() : "";
@@ -753,6 +837,7 @@ public final class ChatSessionPanel extends JPanel {
                 if (card != null) {
                     card.withdraw();
                 }
+                closeInteraction(askId);
                 break;
             }
             case "chat/finish":
@@ -767,7 +852,7 @@ public final class ChatSessionPanel extends JPanel {
                         : new JsonObject();
                 String code = error.has("code") ? error.get("code").getAsString() : "UNKNOWN";
                 String text = error.has("message") ? error.get("message").getAsString() : "";
-                transcript.addErrorMessage("[错误:" + code + "] " + text);
+                transcript.addErrorMessage(AgentBundle.message("ui.error.code", code) + " " + text);
                 finishTask();
                 setStatus(AgentBundle.message("status.error"));
                 break;
@@ -826,24 +911,8 @@ public final class ChatSessionPanel extends JPanel {
         if (args.length() > 400) {
             args = args.substring(0, 400) + "...";
         }
-        String detail = args;
-
-        ApplicationManager.getApplication().invokeLater(() -> {
-            if (transcript.isShowing()) {
-                ToolCallCard card = new ToolCallCard(server, tool, detail);
-                card.setDecisionHandler(approved -> {
-                    pendingConfirms.remove(confirmId);
-                    sendConfirmResult(confirmId, approved);
-                    setStatus(AgentBundle.message("status.thinking"));
-                });
-                if (transcript.addCard(card)) {
-                    pendingConfirms.put(confirmId, card);
-                    setStatus(AgentBundle.message("ui.confirm.status"));
-                    return;
-                }
-            }
-            askConfirmInDialog(confirmId, server, tool, detail);
-        });
+        ToolCallCard card = new ToolCallCard(server, tool, args);
+        presentConfirm(confirmId, card, AgentBundle.message("ui.confirm.title"));
     }
 
     // One card per phase: the plan, the files it touches and the first diff. Allowing it turns
@@ -881,42 +950,63 @@ public final class ChatSessionPanel extends JPanel {
             detail.append(AgentBundle.message("ui.preapprove.diff")).append('\n').append(diff);
         }
         String body = detail.length() == 0 ? AgentBundle.message("ui.preapprove.empty") : detail.toString();
-        String label = team;
-
-        ApplicationManager.getApplication().invokeLater(() -> {
-            ToolCallCard card = ToolCallCard.preapprove(label, body);
-            card.setDecisionHandler(approved -> {
-                pendingConfirms.remove(confirmId);
-                sendConfirmResult(confirmId, approved);
-                transcript.addNotice(approved
-                        ? AgentBundle.message("ui.preapprove.allowed")
-                        : AgentBundle.message("ui.preapprove.rejected"));
-                setStatus(AgentBundle.message("status.thinking"));
-            });
-            if (transcript.isShowing() && transcript.addCard(card)) {
-                pendingConfirms.put(confirmId, card);
-                setStatus(AgentBundle.message("ui.preapprove.status"));
-                return;
-            }
-            int answer = Messages.showYesNoDialog(project,
-                    AgentBundle.message("ui.preapprove.dialog", label, body),
-                    AgentBundle.message("ui.preapprove.title"),
-                    AgentBundle.message("ui.preapprove.allow"),
-                    AgentBundle.message("ui.preapprove.reject"),
-                    Messages.getQuestionIcon());
-            sendConfirmResult(confirmId, answer == Messages.YES);
-        });
+        presentConfirm(confirmId, ToolCallCard.preapprove(team, body),
+                AgentBundle.message("ui.preapprove.title"));
     }
 
     // Fallback path: a dialog is the only option when no transcript is on screen.
     // 保底路径：对话区不在屏幕上时只能用弹框。
-    private void askConfirmInDialog(String confirmId, String server, String tool, String detail) {
-        transcript.addToolLine("mcp " + server + " · " + tool + " · approval required", true, false);
-        int answer = Messages.showYesNoDialog(project,
-                "会话「" + displayTitle() + "」\n\nMCP 服务 \"" + server + "\" 请求调用工具 \"" + tool
-                        + "\"\n\n参数：" + detail,
-                "确认 MCP 工具调用", "允许", "拒绝", Messages.getQuestionIcon());
-        sendConfirmResult(confirmId, answer == Messages.YES);
+    private void presentConfirm(String id, ToolCallCard card, String title) {
+        if (disposed || sendState == SendState.STOPPING || pendingConfirms.containsKey(id)) { return; }
+        pendingConfirms.put(id, card);
+        card.setDecisionHandler(approved -> {
+            if (pendingConfirms.remove(id) != card) { return; }
+            closeInteraction(id);
+            sendConfirmResult(id, approved);
+            setStatus(AgentBundle.message("status.thinking"));
+        });
+        setStatus(AgentBundle.message("ui.confirm.status"));
+        showInteraction(id, card, title, () -> card.decide(false));
+    }
+
+    private void showInteraction(String id, ChatRowView card, String title, Runnable dismiss) {
+        if (transcript.isShowing() && transcript.addCard(card)) { return; }
+        DialogWrapper dialog = new DialogWrapper(project, false) {
+            { init(); setTitle(title); setModal(false); }
+            @Override protected JComponent createCenterPanel() {
+                JPanel content = new JPanel(new BlockListLayout(0)) {
+                    @Override public Dimension getPreferredSize() {
+                        int width = getParent() == null ? 620 : Math.max(160, getParent().getWidth());
+                        return new Dimension(width, card.heightFor(width));
+                    }
+                };
+                content.add(card);
+                JBScrollPane scroll = new JBScrollPane(content);
+                scroll.setPreferredSize(new Dimension(640, 420));
+                return scroll;
+            }
+            @Override protected Action[] createActions() { return new Action[]{getCancelAction()}; }
+            @Override public void doCancelAction() { dismiss.run(); super.doCancelAction(); }
+        };
+        interactionDialogs.put(id, dialog);
+        dialog.show();
+    }
+
+    private void closeInteraction(String id) {
+        DialogWrapper dialog = interactionDialogs.remove(id);
+        if (dialog != null) { dialog.close(DialogWrapper.CANCEL_EXIT_CODE); }
+    }
+
+    private void withdrawInteractions() {
+        if (!SwingUtilities.isEventDispatchThread()) {
+            SwingUtilities.invokeLater(this::withdrawInteractions);
+            return;
+        }
+        for (ToolCallCard card : pendingConfirms.values()) { card.withdraw(); }
+        for (AskCard card : pendingAsks.values()) { card.withdraw(); }
+        pendingConfirms.clear();
+        pendingAsks.clear();
+        for (String id : new ArrayList<>(interactionDialogs.keySet())) { closeInteraction(id); }
     }
 
     private void sendConfirmResult(String confirmId, boolean approved) {
@@ -944,26 +1034,23 @@ public final class ChatSessionPanel extends JPanel {
         if (askId.isEmpty() || !params.has("questions") || !params.get("questions").isJsonArray()) {
             return;
         }
-        ApplicationManager.getApplication().invokeLater(() -> {
-            AskCard card = buildAskCard(params);
-            if (card.isEmpty()) {
-                AskCard.Answer skipped = new AskCard.Answer();
-                skipped.skipped = true;
-                sendAskResult(askId, skipped);
-                return;
-            }
-            card.setAnswerHandler(answer -> {
-                pendingAsks.remove(askId);
-                sendAskResult(askId, answer);
-                setStatus(AgentBundle.message("status.thinking"));
-            });
-            if (transcript.isShowing() && transcript.addCard(card)) {
-                pendingAsks.put(askId, card);
-                setStatus(AgentBundle.message("ui.ask.status"));
-                return;
-            }
-            askInDialog(askId, params.getAsJsonArray("questions"));
+        if (pendingAsks.containsKey(askId)) { return; }
+        AskCard card = buildAskCard(params);
+        if (card.isEmpty()) {
+            AskCard.Answer skipped = new AskCard.Answer();
+            skipped.skipped = true;
+            sendAskResult(askId, skipped);
+            return;
+        }
+        pendingAsks.put(askId, card);
+        card.setAnswerHandler(answer -> {
+            if (pendingAsks.remove(askId) != card) { return; }
+            closeInteraction(askId);
+            sendAskResult(askId, answer);
+            setStatus(AgentBundle.message("status.thinking"));
         });
+        setStatus(AgentBundle.message("ui.ask.status"));
+        showInteraction(askId, card, AgentBundle.message("ui.ask.dialog.title"), card::skip);
     }
 
     private static AskCard buildAskCard(JsonObject params) {
@@ -998,6 +1085,11 @@ public final class ChatSessionPanel extends JPanel {
         return card.finishQuestions();
     }
 
+    private static String invocationKey(JsonObject params) {
+        String id = textOf(params, "invocationId");
+        return id.isEmpty() ? textOf(params, "toolCallId") : id;
+    }
+
     private static String textOf(JsonObject object, String field) {
         if (!object.has(field) || object.get(field).isJsonNull()) {
             return "";
@@ -1012,26 +1104,41 @@ public final class ChatSessionPanel extends JPanel {
     // to scan than either language alone.
     // 工具进度刻意按开发者日志的风格写：工具名、路径、耗时一律英文。
     // 用中文句式包住拉丁标识，比两种语言任一单独使用都更难扫读。
-    private void emitToolStart(String toolName, String toolCallId, JsonObject args) {
-        if (!toolCallId.isEmpty()) {
-            toolTraces.put(toolCallId, new ToolTrace(toolName));
-        }
+    private void emitToolStart(String toolName, String key, JsonObject args) {
+        String label = toolLine(toolName, args);
+        // The step group is keyed per invocation; calls without an id still need a unique key.
+        // 步骤组按调用实例定位；没有 id 的调用也要一个唯一键。
+        String stepKey = key.isEmpty() ? "call:" + (++stepSeq) : key;
+        toolTraces.put(stepKey, new ToolTrace(toolName, label));
         activeSteps++;
-        transcript.addToolLine(toolLine(toolName, args), true, false);
+        transcript.beginTool(stepKey, label);
+        transcript.setStepsRunning(activeSteps > 0);
     }
 
-    private void emitToolEnd(String toolCallId, boolean ok, String summary) {
-        ToolTrace trace = toolCallId.isEmpty() ? null : toolTraces.remove(toolCallId);
+    private void emitToolProgress(String key, String stage) {
+        if (key.isEmpty() || stage.isEmpty()) {
+            return;
+        }
+        ToolTrace trace = toolTraces.get(key);
+        transcript.updateTool(key, trace == null ? "" : trace.label, stage);
+    }
+
+    private void emitToolEnd(String key, boolean ok, String state, String errorCode, String summary) {
+        ToolTrace trace = key.isEmpty() ? null : toolTraces.remove(key);
         activeSteps = Math.max(0, activeSteps - 1);
         String name = trace == null || trace.name.isEmpty() ? "tool" : trace.name;
-        StringBuilder line = new StringBuilder(name).append(ok ? " · done" : " · failed");
+        StringBuilder line = new StringBuilder(trace == null || trace.label.isEmpty() ? name : trace.label);
         if (trace != null) {
             line.append(" · ").append(seconds(System.currentTimeMillis() - trace.startedAt));
         }
         if (!summary.isBlank()) {
             line.append(" · ").append(shorten(summary, 120));
         }
-        transcript.addToolLine(line.toString(), activeSteps > 0, !ok);
+        if (!ok && !errorCode.isBlank()) {
+            line.append(" · ").append(errorCode);
+        }
+        transcript.updateTool(key, line.toString(), state.isEmpty() ? (ok ? "succeeded" : "failed") : state);
+        transcript.setStepsRunning(activeSteps > 0);
     }
 
     // `read_file · src/main/java/App.java`: the tool name plus its most telling argument.
@@ -1088,85 +1195,22 @@ public final class ChatSessionPanel extends JPanel {
         return String.format(java.util.Locale.ROOT, "%.1fs", millis / 1000.0);
     }
 
-    // Name and start time of a tool call that is still running.
-    // 还在跑的工具调用的名字与起始时间。
+    // Name, first-line label and start time of a tool call that is still running.
+    // 还在跑的工具调用：名字、首行文案与起始时间。
     private static final class ToolTrace {
         final String name;
+        final String label;
         final long startedAt;
 
-        ToolTrace(String name) {
+        ToolTrace(String name, String label) {
             this.name = name == null ? "" : name;
+            this.label = label == null ? "" : label;
             this.startedAt = System.currentTimeMillis();
         }
     }
 
     // Fallback path: one dialog per question. Multi-select degrades to single choice.
     // 兵底路径：逐题弹框；多选在对话框里降为单选。
-    private void askInDialog(String askId, Iterable<JsonElement> questions) {
-        AskCard.Answer answer = new AskCard.Answer();
-        for (JsonElement element : questions) {
-            if (!element.isJsonObject()) {
-                continue;
-            }
-            JsonObject question = element.getAsJsonObject();
-            String text = textOf(question, "question");
-            String title = textOf(question, "header");
-            if (title.isEmpty()) {
-                title = AgentBundle.message("ui.ask.dialog.title");
-            }
-            List<String> labels = new ArrayList<>();
-            if (question.has("options") && question.get("options").isJsonArray()) {
-                for (JsonElement optionElement : question.getAsJsonArray("options")) {
-                    if (optionElement.isJsonObject()) {
-                        String label = textOf(optionElement.getAsJsonObject(), "label");
-                        if (!label.isEmpty()) {
-                            labels.add(label);
-                        }
-                    }
-                }
-            }
-            boolean allowCustom = !question.has("allowCustom")
-                    || question.get("allowCustom").getAsBoolean();
-            List<String> picked = new ArrayList<>();
-            String custom = "";
-            if (labels.isEmpty()) {
-                custom = Messages.showInputDialog(project, text, title,
-                        Messages.getQuestionIcon());
-                if (custom == null) {
-                    answer.skipped = true;
-                    break;
-                }
-            } else {
-                List<String> choices = new ArrayList<>(labels);
-                if (allowCustom) {
-                    choices.add(AgentBundle.message("ui.ask.dialog.custom"));
-                }
-                int index = Messages.showChooseDialog(project,
-                        "会话「" + displayTitle() + "」\n\n" + text, title,
-                        Messages.getQuestionIcon(), choices.toArray(new String[0]), choices.get(0));
-                if (index < 0) {
-                    answer.skipped = true;
-                    break;
-                }
-                if (allowCustom && index == labels.size()) {
-                    String typed = Messages.showInputDialog(project,
-                            AgentBundle.message("ui.ask.dialog.input"), title,
-                            Messages.getQuestionIcon());
-                    if (typed == null) {
-                        answer.skipped = true;
-                        break;
-                    }
-                    custom = typed.trim();
-                } else {
-                    picked.add(labels.get(index));
-                }
-            }
-            answer.picked.add(picked);
-            answer.custom.add(custom);
-        }
-        sendAskResult(askId, answer);
-    }
-
     private void sendAskResult(String askId, AskCard.Answer answer) {
         List<Map<String, Object>> items = new ArrayList<>();
         for (int i = 0; i < answer.picked.size(); i++) {
@@ -1190,22 +1234,37 @@ public final class ChatSessionPanel extends JPanel {
     }
 
     private void onChatErrorJson(JsonObject response) {
+        if (!SwingUtilities.isEventDispatchThread()) {
+            SwingUtilities.invokeLater(() -> onChatErrorJson(response));
+            return;
+        }
         JsonObject error = response.has("error") && response.get("error").isJsonObject()
                 ? response.getAsJsonObject("error")
                 : new JsonObject();
-        String text = error.has("message") ? error.get("message").getAsString() : "请求失败";
-        transcript.addErrorMessage("[错误] " + text);
+        String text = error.has("message") ? error.get("message").getAsString()
+                : AgentBundle.message("ui.requestFailed");
+        transcript.addErrorMessage(AgentBundle.message("ui.error.prefix") + " " + text);
         finishTask();
         setStatus(AgentBundle.message("status.error"));
     }
 
     private void finishTask() {
-        currentTaskId = null;
+        if (!SwingUtilities.isEventDispatchThread()) {
+            SwingUtilities.invokeLater(this::finishTask);
+            return;
+        }
+        synchronized (taskLock) {
+            currentTaskId = null;
+            taskConnection = null;
+            sendState = SendState.IDLE;
+        }
+        withdrawInteractions();
         // Nothing is running any more: a cancelled or failed call would otherwise leave the step
         // group "running" forever, because its end event never arrives.
         // 任务已结束：被取消或失败的调用不会再有结束事件，不清空就会让步骤组永远显示“执行中”。
         toolTraces.clear();
         activeSteps = 0;
+        transcript.setStepsRunning(false);
         // Freeze the turn clock so a later repaint (model switch, usage event) does not keep
         // counting past the end of the task.
         // 把本轮耗时定住，避免之后的重绘（换模型、用量事件）把时间继续往后算。
@@ -1216,6 +1275,235 @@ public final class ChatSessionPanel extends JPanel {
         setBusy(false);
         refreshMeta();
         owner.onTaskCleared(this);
+        // The ledger may have changed without a write sync (cancel, undo from another tab).
+        // 账本可能在没有写入同步的情况下变了（取消、另一标签页撤销），这里再拉一次。
+        refreshChanges();
+    }
+
+    // ------------------------------------------------------------------ change review
+
+    // The container pushes the summary after every write sync and on core/hello, so the strip
+    // never polls; an explicit refresh covers the cases that change the ledger on our side.
+    // 容器在每次写入同步与 core/hello 后推送摘要，变更条不需要轮询；
+    // 主动刷新只用于账本因本端动作而变化的场景。
+    void applyReviewSummary(ChangeSummary.Summary summary) {
+        if (disposed) {
+            return;
+        }
+        ApplicationManager.getApplication().invokeLater(() -> {
+            if (disposed) {
+                return;
+            }
+            review = summary;
+            changesPanel.setSummary(summary);
+            revalidate();
+        });
+    }
+
+    void refreshChanges() {
+        if (disposed) {
+            return;
+        }
+        coreService.reviewSummary(sessionId).thenAccept(this::applyReviewSummary).exceptionally(error -> {
+            LOG.warn("review summary failed", error);
+            ApplicationManager.getApplication().invokeLater(() -> {
+                if (!disposed) {
+                    transcript.addNotice(AgentBundle.message("changes.loadFailed", messageOf(error)));
+                }
+            });
+            return null;
+        });
+        // A Core without change-review-v1 silently falls back to the preview confirmation; say so
+        // once the user picks review-after-write, otherwise the missing panel looks like a bug.
+        // Core 不支持变更审阅时会退回写入前预览；用户选了写入后审阅时要说明原因。
+        if (coreService.connectionOrNull() != null
+                && ReportSettingsState.getInstance().isAfterApply()
+                && !coreService.isReviewSupported()) {
+            setStatus(AgentBundle.message("session.editMode.compat"));
+        }
+    }
+
+    // One ledger action at a time: ChangeReview validates the set revision, so two overlapping
+    // clicks would only produce STALE_REVISION errors.
+    // 账本动作一次一个：ChangeReview 按集合版本校验，重叠提交只会换来过期版本错误。
+    private void submitReview(ChangeSummary.FileRow file, String action) {
+        if (disposed || reviewActionPending) {
+            return;
+        }
+        ChangeSummary.SetRow set = file == null ? openSet() : setOf(file);
+        if (set == null) {
+            refreshChanges();
+            return;
+        }
+        boolean keepCurrent = "keep_current".equals(action);
+        reviewActionPending = true;
+        changesPanel.setBusy(true);
+        ChangeReview.Request request = new ChangeReview.Request(UUID.randomUUID().toString(), sessionId,
+                set.id(), set.revision(), action, keepCurrent && file != null ? file.id() : null);
+        coreService.reviewChanges(request, session -> isBusy(), path -> keepCurrent && confirmRelease(path))
+                .thenAccept(result -> ApplicationManager.getApplication().invokeLater(() -> {
+                    reviewActionPending = false;
+                    changesPanel.setBusy(false);
+                    reportReview(result);
+                    refreshChanges();
+                }))
+                .exceptionally(error -> {
+                    ApplicationManager.getApplication().invokeLater(() -> {
+                        reviewActionPending = false;
+                        changesPanel.setBusy(false);
+                        transcript.addNotice(AgentBundle.message("changes.failed", messageOf(error)));
+                        refreshChanges();
+                    });
+                    return null;
+                });
+    }
+
+    private void reportReview(ChangeReview.Result result) {
+        List<String> parts = new ArrayList<>();
+        if (result.succeeded() > 0) {
+            parts.add(AgentBundle.message("changes.result.ok", result.succeeded()));
+        }
+        if (result.conflicts() > 0) {
+            parts.add(AgentBundle.message("changes.result.conflict", result.conflicts()));
+        }
+        if (result.failed() > 0) {
+            parts.add(AgentBundle.message("changes.result.failed", result.failed()));
+        }
+        if (parts.isEmpty()) {
+            return;
+        }
+        transcript.addNotice(String.join(" · ", parts));
+        for (ChangeModel.ReviewItem item : result.items()) {
+            String code = item.errorCode;
+            if (code == null || code.isBlank()) {
+                continue;
+            }
+            transcript.addNotice(AgentBundle.message("changes.result.item", pathOf(item.changeId), code));
+        }
+    }
+
+    private String pathOf(String changeId) {
+        ChangeSummary.Summary summary = review;
+        if (summary != null) {
+            for (ChangeSummary.FileRow file : summary.changes()) {
+                if (file.id().equals(changeId)) {
+                    return file.path();
+                }
+            }
+        }
+        return changeId;
+    }
+
+    private ChangeSummary.SetRow openSet() {
+        ChangeSummary.Summary summary = review;
+        if (summary != null) {
+            for (ChangeSummary.SetRow set : summary.changeSets()) {
+                if (!set.closed()) {
+                    return set;
+                }
+            }
+        }
+        return null;
+    }
+
+    private ChangeSummary.SetRow setOf(ChangeSummary.FileRow file) {
+        ChangeSummary.Summary summary = review;
+        if (summary != null) {
+            for (ChangeSummary.SetRow set : summary.changeSets()) {
+                if (set.id().equals(file.changeSetId())) {
+                    return set;
+                }
+            }
+        }
+        return null;
+    }
+
+    // The viewer reads snapshots only; the ledger keeps the bytes. A conflict row compares what
+    // the agent wrote against the file as it is now.
+    // 查看器只读快照，字节仍在账本里；冲突行对比「Agent 写入」与「当前文件」。
+    private void showDiff(ChangeSummary.FileRow file) {
+        coreService.changeDiff(sessionId, file.id())
+                .thenAccept(snapshot -> ApplicationManager.getApplication().invokeLater(
+                        () -> openDiff(file, snapshot)))
+                .exceptionally(error -> {
+                    ApplicationManager.getApplication().invokeLater(() -> {
+                        if (!disposed) {
+                            transcript.addNotice(AgentBundle.message("changes.failed", messageOf(error)));
+                        }
+                    });
+                    return null;
+                });
+    }
+
+    private void openDiff(ChangeSummary.FileRow file, ToolDispatcher.DiffSnapshots snapshot) {
+        if (disposed) {
+            return;
+        }
+        boolean againstCurrent = snapshot.current() != null;
+        String path = snapshot.path() == null ? file.path() : snapshot.path();
+        DiffContent left = textContent(againstCurrent ? snapshot.after() : snapshot.before());
+        DiffContent right = textContent(againstCurrent ? snapshot.current() : snapshot.after());
+        SimpleDiffRequest request = new SimpleDiffRequest(
+                AgentBundle.message(againstCurrent ? "changes.diff.current.title" : "changes.diff.title", path),
+                left, right,
+                AgentBundle.message("changes.diff.before"),
+                AgentBundle.message(againstCurrent ? "changes.diff.current" : "changes.diff.after"));
+        DiffManager.getInstance().showDiff(project, request);
+    }
+
+    // Files keep their own encoding; decoding here matches what the editor will show.
+    // 文件保留自己的编码；这里与编辑器看到的内容一致。
+    private static DiffContent textContent(byte[] bytes) {
+        return DiffContentFactory.getInstance().create(FileText.decode(bytes == null ? new byte[0] : bytes).text());
+    }
+
+    private void openChange(ChangeSummary.FileRow file) {
+        String base = project.getBasePath();
+        VirtualFile target = base == null ? null
+                : LocalFileSystem.getInstance().findFileByPath(base + "/" + file.path());
+        if (target == null) {
+            transcript.addNotice(AgentBundle.message("changes.openMissing", file.path()));
+            return;
+        }
+        try {
+            FileEditorManager.getInstance(project).openFile(target, true);
+            setStatus(AgentBundle.message("changes.opened", file.path()));
+        } catch (RuntimeException error) {
+            LOG.warn("open change failed", error);
+            transcript.addNotice(AgentBundle.message("changes.openFailed", messageOf(error)));
+        }
+    }
+
+    // keep_current runs on the project queue thread: the question has to be asked on the EDT and
+    // answered before the queue continues, otherwise the ledger would settle without an answer.
+    // keep_current 在项目队列线程里执行；询问必须在 EDT 上完成并等回答案，否则账本会未经确认就结清。
+    private boolean confirmRelease(String path) {
+        if (SwingUtilities.isEventDispatchThread()) {
+            return askRelease(path);
+        }
+        AtomicBoolean approved = new AtomicBoolean();
+        try {
+            SwingUtilities.invokeAndWait(() -> approved.set(askRelease(path)));
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (InvocationTargetException error) {
+            LOG.warn("release confirmation failed", error);
+            return false;
+        }
+        return approved.get();
+    }
+
+    private boolean askRelease(String path) {
+        return Messages.showYesNoDialog(project, AgentBundle.message("changes.release.message", path),
+                AgentBundle.message("changes.release.title"), Messages.getQuestionIcon()) == Messages.YES;
+    }
+
+    private static String messageOf(Throwable error) {
+        Throwable cause = error instanceof java.util.concurrent.CompletionException && error.getCause() != null
+                ? error.getCause() : error;
+        String message = cause.getMessage();
+        return message == null || message.isBlank() ? cause.getClass().getSimpleName() : message;
     }
 
     // Show the turn's summed token usage; hidden when the endpoint reports none.
@@ -1233,8 +1521,8 @@ public final class ChatSessionPanel extends JPanel {
         if (in == 0 && out == 0) {
             return;
         }
-        transcript.addNotice("本轮用量：" + formatTokens(in) + " 输入 / "
-                + formatTokens(out) + " 输出");
+        transcript.addNotice(AgentBundle.message("ui.usage.turn",
+                formatTokens(in), formatTokens(out)));
     }
 
     private static String formatTokens(long value) {
@@ -1307,8 +1595,8 @@ public final class ChatSessionPanel extends JPanel {
         }
 
         @Override
-        public void onAutoAcceptChanged(boolean autoAccept) {
-            setAutoAccept(autoAccept);
+        public void onEditReviewModeChanged(boolean afterApply) {
+            setEditReviewMode(afterApply);
         }
 
         @Override
@@ -1327,10 +1615,50 @@ public final class ChatSessionPanel extends JPanel {
         }
     }
 
+    // Bridges the pending-changes strip back to this session.
+    // 把待处理变更条的点击转接到本会话。
+    private final class ChangesListener implements ChangesPanel.Listener {
+        @Override
+        public void onDiff(ChangeSummary.FileRow file) {
+            showDiff(file);
+        }
+
+        @Override
+        public void onOpen(ChangeSummary.FileRow file) {
+            openChange(file);
+        }
+
+        @Override
+        public void onKeep(ChangeSummary.FileRow file) {
+            submitReview(file, "keep");
+        }
+
+        @Override
+        public void onUndo(ChangeSummary.FileRow file) {
+            submitReview(file, "undo");
+        }
+
+        @Override
+        public void onRelease(ChangeSummary.FileRow file) {
+            submitReview(file, "keep_current");
+        }
+
+        @Override
+        public void onKeepAll() {
+            submitReview(null, "keep");
+        }
+
+        @Override
+        public void onUndoAll() {
+            submitReview(null, "undo");
+        }
+    }
+
     // Cancel the running task (if any) and release UI resources when the tab closes.
     // 关闭标签时取消仍在跑的任务并释放界面资源。
     public void dispose() {
         LOG.info("dispose session " + sessionId + " task=" + currentTaskId);
+        synchronized (taskLock) { disposed = true; }
         onStop("dispose");
         metaTicker.stop();
         // Never leave a Core confirmation unanswered when the tab goes away.

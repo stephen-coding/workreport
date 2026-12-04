@@ -6,7 +6,7 @@
 
     <groupId>com.workreport</groupId>
     <artifactId>workreport-intellij-plugin</artifactId>
-    <version>3.3.3</version>
+    <version>3.4.0</version>
     <packaging>jar</packaging>
 
     <name>Work Report AI Assistant</name>
@@ -306,5 +306,9 @@
                 <directory>src/main/resources</directory>
             </resource>
         </resources>
+        <testResources>
+            <testResource><directory>src/test/resources</directory></testResource>
+            <testResource><directory>tests/fixtures</directory></testResource>
+        </testResources>
     </build>
 </project>

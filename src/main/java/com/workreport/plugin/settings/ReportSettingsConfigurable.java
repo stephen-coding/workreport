@@ -72,6 +72,8 @@ public final class ReportSettingsConfigurable implements Configurable {
     private JBTextField subagentConcurrencyField;
     private JBTextField temperatureField;
     private JBTextField maxTokensField;
+    private JComboBox<String> editModeBox;
+    private JComboBox<String> languageBox;
     private JBTextArea commandAllowlistField;
 
     // Profiles whose API key is already in the credential store (drives the field placeholder).
@@ -243,6 +245,12 @@ public final class ReportSettingsConfigurable implements Configurable {
                 text("settings.subagentConcurrency"), subagentConcurrencyField);
         card.pair(text("settings.temperature"), temperatureField,
                 text("settings.maxTokens"), maxTokensField);
+        card.row(text("settings.editMode"), natural(editModeBox));
+        card.note(hint(text("settings.editModeTip")));
+        // Same three choices as VS Code: auto follows the user's wording and the IDE locale.
+        // 与 VS Code 同一组选项：auto 跟随用户措辞并以界面语言兜底。
+        card.row(text("settings.language"), natural(languageBox));
+        card.note(hint(text("settings.languageTip")));
         return card;
     }
 
@@ -412,6 +420,18 @@ public final class ReportSettingsConfigurable implements Configurable {
         subagentConcurrencyField = numberField("3", text("settings.subagentConcurrencyTip"));
         temperatureField = numberField("0.2", text("settings.temperatureTip"));
         maxTokensField = numberField("4096", text("settings.maxTokensTip"));
+
+        // Same two states as the composer chip: after_apply is the default, before_apply is opt-in.
+        // 与输入区 chip 同一组状态：写入后审阅为默认，写入前预览为可选项。
+        editModeBox = new JComboBox<>(new String[] {
+                text("settings.editMode.after"), text("settings.editMode.before")});
+        editModeBox.setToolTipText(text("settings.editModeTip"));
+
+        // Index 0 = auto, 1 = 简体中文, 2 = English; selectedLanguage() maps them to wire values.
+        // 索引 0/1/2 分别对应 auto、简体中文、English，由 selectedLanguage() 映射为下发值。
+        languageBox = new JComboBox<>(new String[] {
+                text("settings.language.auto"), text("settings.language.zh"), text("settings.language.en")});
+        languageBox.setToolTipText(text("settings.languageTip"));
 
         commandAllowlistField = new JBTextArea(4, 60);
         commandAllowlistField.setLineWrap(true);
@@ -644,6 +664,8 @@ public final class ReportSettingsConfigurable implements Configurable {
                 || !subagentConcurrencyField.getText().trim().equals(String.valueOf(state.subagentConcurrency))
                 || !temperatureField.getText().trim().equals(String.valueOf(state.temperature))
                 || !maxTokensField.getText().trim().equals(String.valueOf(state.maxTokens))
+                || selectedEditMode() != state.isAfterApply()
+                || !selectedLanguage().equals(state.responseLanguage)
                 || !commandAllowlistField.getText().trim().equals(state.commandAllowlist);
     }
 
@@ -709,6 +731,9 @@ public final class ReportSettingsConfigurable implements Configurable {
                 text("settings.subagentConcurrency"));
         state.temperature = parseTemperature();
         state.maxTokens = parseIntField(maxTokensField, 4096, 256, 32768, text("settings.maxTokens"));
+        state.editReviewMode = selectedEditMode()
+                ? ReportSettingsState.AFTER_APPLY : ReportSettingsState.BEFORE_APPLY;
+        state.responseLanguage = selectedLanguage();
         state.commandAllowlist = commandAllowlistField.getText().trim();
         state.embeddingModel = embeddingModelField.getText().trim().isEmpty()
                 ? "nomic-embed-text" : embeddingModelField.getText().trim();
@@ -763,7 +788,41 @@ public final class ReportSettingsConfigurable implements Configurable {
         subagentConcurrencyField.setText(String.valueOf(state.subagentConcurrency));
         temperatureField.setText(String.valueOf(state.temperature));
         maxTokensField.setText(String.valueOf(state.maxTokens));
+        editModeBox.setSelectedIndex(state.isAfterApply() ? 0 : 1);
+        languageBox.setSelectedIndex(languageIndex(state.responseLanguage));
         commandAllowlistField.setText(state.commandAllowlist);
+    }
+
+    // Index 0 is after_apply; anything else falls back to the opt-in preview mode.
+    // 索引 0 为写入后审阅；其余一律按显式选择的写入前预览处理。
+    private boolean selectedEditMode() {
+        return editModeBox == null || editModeBox.getSelectedIndex() <= 0;
+    }
+
+    // Index 0 = auto, 1 = 简体中文, 2 = English; an unexpected index stays auto.
+    // 索引 0/1/2 对应 auto、简体中文、English；意外下标一律回落到 auto。
+    private String selectedLanguage() {
+        if (languageBox == null) {
+            return ReportSettingsState.LANGUAGE_AUTO;
+        }
+        switch (languageBox.getSelectedIndex()) {
+            case 1:
+                return ReportSettingsState.LANGUAGE_ZH;
+            case 2:
+                return ReportSettingsState.LANGUAGE_EN;
+            default:
+                return ReportSettingsState.LANGUAGE_AUTO;
+        }
+    }
+
+    private static int languageIndex(String language) {
+        if (ReportSettingsState.LANGUAGE_ZH.equals(language)) {
+            return 1;
+        }
+        if (ReportSettingsState.LANGUAGE_EN.equals(language)) {
+            return 2;
+        }
+        return 0;
     }
 
     // ------------------------------------------------------------------ validation helpers
