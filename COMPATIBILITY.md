@@ -189,6 +189,22 @@ label.setFont(JBFont.h1());
 </actions>
 ```
 
+新增的持久化字段也必须能容忍缺失：`workReportSettings.xml` 在 3.4.0 增加了 `responseLanguage`
+（回答语言，`auto` / `zh-CN` / `en`），旧文件读不到时按 `auto` 处理，未知取值也一律回落 `auto`；
+`editReviewMode` 同理（旧文件只有已弃用的 `autoAcceptEdits`）。`settings/update` 下发载荷新增
+`response_language` 与 `ui_locale`：旧 Core 会忽略多余字段，旧 Shell 不下发时 Core 使用默认值
+（`auto` + `zh-CN`），因此两端可以各自升级。
+
+协议级新能力同样走 `ide/hello` / `core/hello` 的能力协商，不升 `protocolVersion`：
+
+| 能力 | 作用 | 缺一侧时 |
+|---|---|---|
+| `tool-lifecycle-v2` | `tool/invoke` 带 `invocationId` 与分阶段预算；新增 `tool/progress`、`tool/cancel` 与 `chat/toolStart` / `chat/toolEnd` 的 `invocationId` | 退回旧的单次 `tool/invoke` 请求/响应，Shell 串行执行写操作，不显示单独进度 |
+| `change-review-v1` | `after_apply` 写入、`changes/update` / `changes/snapshot` 账本与恢复核对 | 自动降为逐次 `before_apply` 预览，不提供 Keep / Undo；输入区模式 chip 如实显示当前行为 |
+
+两边都声明才启用；旧 Shell 不认识 `changes/*` 这类新通知时直接忽略，旧 Core 收到未知请求只回
+一条 `unknown method: <名称>`（`PROTOCOL_ERROR`）错误，不会破坏已有会话。
+
 ---
 
 ## 🛡️ 确保向后兼容的最佳实践

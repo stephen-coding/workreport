@@ -2,7 +2,7 @@
 <idea-plugin>
     <id>com.workreport.ai-assistant</id>
     <name>Agent Coding Assistant</name>
-    <version>3.3.3</version>
+    <version>3.4.0</version>
     <vendor url="https://github.com/stephen-coding/workreport">WeeklyReport</vendor>
     <description><![CDATA[
         AI coding agent for IntelliJ-based IDEs. Chat with a language-agnostic agent core
@@ -37,6 +37,38 @@
     <resource-bundle>messages.AgentBundle</resource-bundle>
 
     <change-notes><![CDATA[
+<h3>3.4.0</h3>
+<ul>
+  <li>Edit review: writes land first and show up in a "Pending changes" panel with Diff / Keep /
+      Undo (default <code>after_apply</code>); <code>before_apply</code> is still available and asks
+      before every write. Deletes are always confirmed on their own. The old
+      <code>autoAcceptEdits</code> flag is migrated with a one-time notice.</li>
+  <li>Per-project change ledger (<code>changes-v1</code>): a manifest plus SHA-256 byte snapshots
+      (4 MiB per file, 256 MiB per project, terminal entries kept 14 days). Crash recovery
+      classifies prepared edits as applied / aborted / recovery_conflict instead of rewriting.
+      Keep only marks acceptance (no Git commit); Undo requires the file to still match the AI result.</li>
+  <li>Tool execution rework: side effects are sequential barriers (read-only calls run in bounded
+      parallel), every call carries an <code>invocationId</code>, phases are timed (10s receive /
+      900s queue / 1800s confirmation / 30s execution, commands 120s by default up to 600s),
+      cancels are idempotent and repeated identical calls reuse the cached result.</li>
+  <li>Answer language: new <code>response_language</code> (<code>auto</code> / <code>zh-CN</code> /
+      <code>en</code>) and <code>ui_locale</code>. <code>auto</code> follows the user's latest
+      message and falls back to the IDE language; code, commands, paths, JSON keys and error
+      messages are never translated.</li>
+  <li>Chat: one step per tool invocation with status, error code and duration; reasoning and
+      <code>ask_user</code> cards on both clients; the VS Code UI is bilingual now.</li>
+  <li>Protocol stays 1.0 with optional <code>tool-lifecycle-v2</code> / <code>change-review-v1</code>
+      capabilities, so either side can upgrade alone.</li>
+</ul>
+<p>中文说明：写入默认改为「写入后审阅」——改动直接落盘并记账，在「待处理变更」里可 Diff / 保留 /
+撤销；「写入前预览」仍可切换，两种模式下删除文件都单独确认。双端各存一份字节级变更账本
+（单项 4 MiB、项目 256 MiB、终结记录保留 14 天），崩溃后按实际字节判定已完成或已放弃，不自动重写；
+保留只标记接受、不提交 Git，撤销要求文件仍是 AI 写入后的内容。工具执行改为副作用顺序屏障，
+每次调用带 <code>invocationId</code> 与分阶段计时，取消幂等、重复调用复用结果。新增回答语言设置
+（自动 / 简体中文 / English）：自动时跟随你最新一条提问的语言，判断不出时用 IDE 界面语言兜底，
+代码、命令、路径、JSON 键名与错误原文不翻译。VS Code 界面同步支持中英双语，两端协议仍为 1.0，
+新增能力可选协商，可以各自升级。</p>
+
 <h3>3.3.3</h3>
 <ul>
   <li>Long tasks no longer stop by accident: send and stop share one round button, so the tap that

@@ -57,7 +57,7 @@ Network traffic goes only to the model endpoint that **you** configure.
 
 | 路径 | 内容 | 是否可删 |
 |---|---|---|
-| `~/.agent/data/<projectId>/` | 会话历史（含 todos）、代码索引 `code_index.db`、记忆库 | 可删，删后会话与索引重建 |
+| `~/.agent/data/<projectId>/` | 会话历史（含 todos）、代码索引 `code_index.db`、记忆库、变更账本 `changes-v1/`（写入前的文件字节快照，供 Diff / 撤销） | 可删，删后会话、索引与待处理变更记录重建 |
 | `~/.agent/logs/` | 运行日志（按天滚动）、`usage.jsonl` 用量记录（仅本地，不上传） | 可删 |
 | `~/.agent/memories/`、`~/.agent/subagents/` | 全局记忆与子代理定义 | 可删 |
 | `<项目>/.agent/` | 项目级记忆、`mcp.json`、项目级 Skills / Subagents | 可删，建议纳入版本控制前先检查 |
@@ -82,7 +82,7 @@ Network traffic goes only to the model endpoint that **you** configure.
 
 ## 6. 如何删除你的数据
 
-1. **会话与索引**：关闭 IDE，删除 `~/.agent/data/<projectId>/`（`<projectId>` 为项目路径哈希）。
+1. **会话与索引**：关闭 IDE，删除 `~/.agent/data/<projectId>/`（`<projectId>` 为项目路径哈希），变更账本快照在同一目录下，会一并清除。
 2. **全部本地数据**：删除 `~/.agent/` 与项目下的 `.agent/` 目录。
 3. **API Key**：在设置页删除对应模型配置；如怀疑残留，可在 IDE 的 `PasswordSafe`
    中删除服务名 `WorkReportPlugin` 下的条目（密码库文件位于 IDE 配置目录的 `c.pwd` / `kdbx`）。
@@ -105,7 +105,8 @@ Network traffic goes only to the model endpoint that **you** configure.
   a cloud endpoint sends it to that provider, under that provider's own policy.
 - **What is sent:** your messages, and only the file contents / command output / git data that tools
   actually read during the conversation, plus optional inline-completion context.
-- **What is stored locally:** conversations, code index, memories and logs under `~/.agent/`,
+- **What is stored locally:** conversations, code index, memories, change snapshots (`changes-v1/`,
+  local copies of files before the Agent wrote them) and logs under `~/.agent/`,
   project-level settings under `<project>/.agent/`, and API keys in the IDE `PasswordSafe`.
 - **Deleting data:** remove those directories, or uninstall the plugin and clean them up manually.
 - **Third parties:** none beyond the model endpoint you choose and any MCP server you configure.

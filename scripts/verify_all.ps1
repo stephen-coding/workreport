@@ -55,8 +55,10 @@ if (-not $SkipNode) {
         if (-not (Test-Path "node_modules")) {
             Invoke-Step "vscode npm install" { npm install --no-audit --no-fund }
         }
-        Invoke-Step "vscode compile" { npm run compile }
+        Invoke-Step "vscode compile and unit tests" { npm test }
+        Invoke-Step "vscode settings parity" { npm run check:settings }
         Invoke-Step "vscode rpc smoke" { npm run smoke }
+        Invoke-Step "vscode lifecycle smoke" { npm run smoke:lifecycle }
     }
     finally {
         Pop-Location
@@ -66,6 +68,7 @@ if (-not $SkipNode) {
 if (-not $SkipJava) {
     Push-Location $root
     try {
+        Invoke-Step "shell pure Java tests (JDK 21+)" { mvn -B -f tests/java-core/pom.xml test }
         # The 2026.3 platform is built for JVM 25, so an older JDK cannot read its class files.
         # 2026.3 平台用 Java 25 编译，旧 JDK 读不了它的 class 文件（错误的版本 69.0）。
         # Check the JDK Maven will actually use: JAVA_HOME first, PATH second.
@@ -83,7 +86,8 @@ if (-not $SkipJava) {
             $failures.Add("intellij compile (needs JDK 25, found $javacVersion)")
         }
         else {
-            Invoke-Step "intellij compile" { mvn -q -DskipTests compile }
+            Invoke-Step "intellij tests" { mvn -B test }
+            Invoke-Step "intellij package" { mvn -B -DskipTests package }
         }
     }
     finally {

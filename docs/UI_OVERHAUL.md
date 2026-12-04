@@ -19,7 +19,7 @@ ui/chat/      BlockView / ChatRowView / MeasuredComponent（测量契约）
               EmptyState、ToolCallCard、AskCard、ClassicTranscript（回退实现）
 ui/picker/    PickerPopup（历史 / 记忆共用）
 ui/           AgentChatPanel（标签条、图标组、弹窗接线）、ChatSessionPanel（会话内状态行 + 卡片兜底）
-              ChatTranscript（门面，公开 API 不变）、ChatComposer、TodoStrip、SessionTabsBar
+              ChatTranscript（门面，公开 API 不变）、ChatComposer、TodoStrip、SessionTabsBar、ChangesPanel
 ```
 
 渲染流水线：
@@ -128,6 +128,7 @@ Core token 流 ─► ChatView.appendAssistantToken ─► 40 ms 合并窗口
 | `EmptyState` | 产品图标 + 标题 + 4 张建议卡（点击填入输入框） |
 | `ChatComposer` | 浮动卡片 + 焦点环 + 自绘 chip + 圆形发送；公开 API 不变 |
 | `TodoStrip` | 自绘 chevron 与状态标记（环形 / 半环 / 勾），不再依赖 `☐ ◐ ☑` 字形 |
+| `ChangesPanel` | 待处理变更条（3.4.0）：每个文件一行（类型标记 + 相对路径 + `+新增 −删除` + 状态 + `Diff` / `保留` / `撤销`），表头右侧 `全部保留` / `全部撤销`；超过 5 行内部滚动，无待处理项时整条隐藏。状态 `待处理` / `恢复待核对` / `冲突` / `恢复冲突` 决定可用动作；`Diff` 与 `打开` 在任务运行中也始终可用 |
 | `PickerPopup` | 历史 / 记忆共用：顶部搜索（300 ms 防抖）、行内 hover 动作（从右往左排布）、`↑↓` 选行 / `Enter` 打开 / `Esc` 关闭、空结果文案、底部快捷键提示 |
 | `ClassicTranscript` | `-Dagent.ui.classic=true` 时的 3.0 实现（`MessageRow` + `MarkdownRenderer.toHtml`），3.2.0 删除 |
 
@@ -161,6 +162,7 @@ Core token 流 ─► ChatView.appendAssistantToken ─► 40 ms 合并窗口
 | 历史 / 记忆弹窗 | `↑`/`↓` 选行、`Enter` 打开、`Esc` 关闭、`Tab` 到搜索框 |
 | MCP 确认卡片 | `Enter` 允许、`Esc` 拒绝 |
 | 提问卡片 | `Enter` 提交、`Esc` 跳过；「其它…」行内 `JTextField` 正常编辑 |
+| 待处理变更 | 行内按钮可 `Tab` 聚焦、`Enter` 触发；`Esc` 关闭 Diff 与「结束跟踪」确认 |
 
 - 所有动作都有 tooltip；自绘控件维护 hit-test 矩形，鼠标不落在矩形上则不改光标。
 - 文本可选可复制：每块安装 `TransferHandler` 输出纯文本（代码块保留缩进），消息级「复制」兜底。
@@ -174,6 +176,8 @@ Core token 流 ─► ChatView.appendAssistantToken ─► 40 ms 合并窗口
 | 解析异常 | 该块降级为纯文本块并记一次日志，不抛到 EDT |
 | 面板不可见 | MCP 确认回退到模态对话框（`transcript.isShowing()` 为假时）；模型提问回退到逐题「选择 / 输入」对话框 |
 | 平台差异（252–262） | 只用稳定 API：`JBUI` / `JBColor` / `UIUtil` / `AllIcons` / `JBPopupFactory` / `EditorTextField` |
+| Core 未声明 `change-review-v1` | 待处理变更条不显示，`write_file` / `edit_file` 回到逐次 diff 预览；输入区模式 chip 如实显示「写入前预览」 |
+| 账本冲突 | 文件被账本之外的改动覆盖时只给 Diff / 打开 / 结束跟踪，不做自动覆盖 |
 
 ## 10. 性能门槛
 
@@ -190,4 +194,5 @@ Core token 流 ─► ChatView.appendAssistantToken ─► 40 ms 合并窗口
 新增文案统一前缀 `ui.*`（`ui.chat.*` / `ui.composer.*` / `ui.empty.*` / `ui.steps.*` / `ui.reasoning.*` / `ui.code.*` /
 `ui.message.*` / `ui.picker.*` / `ui.confirm.*` / `ui.ask.*`），同时写入 `messages/AgentBundle.properties` 与
 `AgentBundle_en.properties`，两文件键必须等量（`verify_all.ps1` 会校验）。Core 的提示词与工具描述仍保持中文。
+3.4.0 的变更审阅文案另用 `changes.*` 前缀（含状态、动作与 diff 标题），与 Core 下发的状态名一一对应，便于两侧对齐。
 工具 / 子代理进度行是为开发者看的时间线，刻意保持英文（`read_file · path · done · 0.4s`），不走 bundle。

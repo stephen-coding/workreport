@@ -4,7 +4,7 @@
 
 **IntelliJ IDEA 插件 + VS Code 扩展 · 由语言无关的 Python Agent Core 驱动**
 
-[![Version](https://img.shields.io/badge/version-3.3.3-blue.svg)](https://github.com/stephen-coding/workreport)
+[![Version](https://img.shields.io/badge/version-3.4.0-blue.svg)](https://github.com/stephen-coding/workreport)
 [![IntelliJ](https://img.shields.io/badge/IntelliJ-2025.2--2026.3-green.svg)](https://www.jetbrains.com/idea/)
 ![Build](https://img.shields.io/badge/since--build-252%20%7C%20until--build-263.*-lightgrey.svg)
 [![JDK](https://img.shields.io/badge/JDK-25%20build%20%2F%2021%20bytecode-orange.svg)](https://adoptium.net/)
@@ -22,7 +22,7 @@
 一套本地优先的编码 Agent。**一个 Core，两个 Shell**：
 
 - **Agent Core**（Python，`core/`）：唯一的“大脑”。负责模型调用、工具循环、上下文裁剪、记忆、Skill、MCP、子代理与语义索引；它**不直接碰用户文件**。
-- **IntelliJ Shell**（Java 21 + Kotlin，`src/main/`）：底部 `AgentCoder` 工具窗口、diff 确认、文件/搜索/Git 工具、行内补全。
+- **IntelliJ Shell**（Java 21 + Kotlin，`src/main/`）：底部 `AgentCoder` 工具窗口、编辑审阅与变更账本、文件/搜索/Git 工具、行内补全。
 - **VS Code Shell**（TypeScript，`vscode/`）：协议对等的轻量 Shell，共享同一个 Core。
 
 Shell 与 Core 通过 **JSON Lines RPC（stdio）** 通信：Shell 发请求，Core 推送流式事件；Core 需要读写文件时再回调 Shell 执行。因此同一个 Core 可以同时服务 IntelliJ 全家桶和 VS Code，行为一致。
@@ -41,7 +41,8 @@ Shell 与 Core 通过 **JSON Lines RPC（stdio）** 通信：Shell 发请求，C
 | 并行会话 | 最多 8 个标签各自独立 `sessionId` / `taskId`，事件按 `taskId` 路由；写操作在项目级串行 | `AgentChatPanel` / `ProjectWriteGate` |
 | 会话持久化 | 每个会话一个 JSON，Core 重启后按需恢复；历史列表可回放、续聊、删除并回收磁盘 | `agent/store.py` / `session/*` RPC |
 | 工具系统 | 11 个 Shell 侧工具 + 10 个 Core 内置工具，按 `auto/preview/confirm` 分级授权 | `tools/remote.py` / `agent/permissions.py` |
-| 编辑与回退 | 写文件前 diff 确认卡；每次写前做内存快照，`revert_file` 可逐步回退 | `EditTools` / `FileSnapshots` |
+| 编辑审阅 | 默认写入后审阅：写入直接落盘并记账，改动进入上方「待处理变更」，可 Diff / 保留 / 撤销；`before_apply` 仍可切回逐次预览，两种模式下删除都单独确认 | `agent/changes/` / `ChangesPanel` / `changes/*` |
+| 变更账本 | 双端各存字节级快照（SHA-256、单项 4 MiB、项目 256 MiB、终结记录 14 天），崩溃后按实际字节判定 applied / aborted / conflict，不自动重写；保留不提交 Git | `changes/ChangeStore` / `rpc/change_review.py` |
 | 记忆 | SQLite FTS5 检索 + Markdown 镜像；启动时把 overview 注入 system prompt | `memory/` |
 | Skill | `SKILL.md` 技能包，内置日报/周报/季报/年报四个报告技能，可被用户级/项目级覆盖 | `skills/` |
 | MCP | stdio 与 HTTP 两种客户端，工具以 `mcp__server__tool` 暴露，调用需确认 | `mcp/` |
@@ -50,6 +51,7 @@ Shell 与 Core 通过 **JSON Lines RPC（stdio）** 通信：Shell 发请求，C
 | 行内补全 | 编辑器 Ghost text（FIM），Tab 接受 / Esc 取消，1.5 s 超时静默降级 | `AgentInlineCompletionProvider` / `llm/completion.py` |
 | 语义索引 | 本地 Embedding + SQLite float32 向量，tree-sitter 切块，按 sha1 增量构建 | `codeindex/` |
 | 多模型切换 | 模型列表 + 独立的每模型 API Key，输入区下拉即时切换 | `ReportSettingsConfigurable` / `settings/update` |
+| 回答语言 | `auto` 跟随你最新一条提问的语言，判断不出时用 IDE 界面语言兜底；也可固定中文或 English，规则传播到子代理与团队 | `loop.language_instruction` / `response_language` |
 | Rust 加速 | tokenizer 与代码切块可走 PyO3 扩展，缺失时自动回退纯 Python | `core/native/` |
 | 免 Python 分发 | PyInstaller 打包 `agent-core.exe` 并塞进插件 zip | `packaging/agent-core.spec` |
 
@@ -62,7 +64,7 @@ Shell 与 Core 通过 **JSON Lines RPC（stdio）** 通信：Shell 发请求，C
 │  IntelliJ 插件 (Java/Kotlin)                  VS Code 扩展 (TypeScript)     │
 │  ├─ AgentCoder 工具窗口 / 多会话标签          ├─ Webview 对话视图           │
 │  ├─ 文件 / 搜索 / Git 工具（IDE API）         ├─ Node fs / git CLI 工具     │
-│  ├─ diff 确认卡 + 内存快照                    ├─ diff 确认 + 快照           │
+│  ├─ diff 确认卡 + 变更账本                    ├─ diff 确认 + 账本           │
 │  └─ 行内补全 Provider                         └─ （无补全）                 │
 └───────────────────────────────────┬───────────────────────────────────────┘
                  JSON Lines RPC over stdio（请求 + 通知，双向）
@@ -83,16 +85,16 @@ Shell 与 Core 通过 **JSON Lines RPC（stdio）** 通信：Shell 发请求，C
 **职责边界**（改动代码前请先确认自己站在哪一侧）：
 
 1. **Core 只思考与调度**，不写用户文件；`write_file` / `edit_file` / `delete_file` / `revert_file` 一律 `remote=True`，交给 Shell。
-2. **Shell 只做 IDE 侧动作**：文件 IO、Git、diff 确认、终端命令执行、行内补全。Shell 不实现 Agent 策略——终端命令是否弹窗由 Core 判定（白名单免确认、危险命令直接拒绝，见 [3.0 路线 §5.1](docs/ROADMAP_TO_3.0.md)）。
+2. **Shell 只做 IDE 侧动作**：文件 IO、Git、编辑确认与变更账本、终端命令执行、行内补全。Shell 不实现 Agent 策略——终端命令是否弹窗由 Core 判定（白名单免确认、危险命令直接拒绝，见 [3.0 路线 §5.1](docs/ROADMAP_TO_3.0.md)）。
 3. **协议是唯一契约**：新增能力要么加 RPC 方法/通知，要么加工具定义；不在两侧各写一份逻辑（`vscode/src/settings.ts` 复刻的协议判定是唯一例外，用于发送前的即时校验）。
 
 ### RPC 一览
 
 | 方向 | 消息 | 方法 |
 |---|---|---|
-| Shell → Core | 请求 | `ping`、`chat/start`、`tool/result`、`agent/confirmResult`、`ask/userAnswer`、`inline/complete`、`index/build`、`index/status`、`session/list`、`session/get`、`session/delete`、`session/search`、`memory/pending`、`memory/promote`、`memory/discard`、`usage/report`、`team/list`、`team/artifacts` |
-| Shell → Core | 通知 | `ide/hello`（握手：协议版本 + IDE 类型 + capabilities）、`settings/update`（模型/端点/MCP 变更即时下发）、`chat/cancel` |
-| Core → Shell | 通知 | 共 19 种：`core/hello`、`agent/ping`（3 s 心跳）、`session/indexProgress`、`index/progress`、`memory/pendingChanged`、`chat/token`、`chat/reasoning`（思考过程增量）、`chat/toolStart`、`chat/toolEnd`、`chat/notice`、`chat/subagent`、`chat/artifact`（黑板投稿）、`chat/todos`、`chat/finish`、`chat/error`、`tool/invoke`（Core 请求 Shell 执行工具）、`agent/confirm`（弹确认；`kind="preapprove"` 为团队预审）、`ask/user`（模型提问）/ `ask/withdraw`（撤题） |
+| Shell → Core | 请求 | `ping`、`chat/start`、`tool/result`、`tool/progress`、`changes/update`、`changes/snapshot`、`agent/confirmResult`、`ask/userAnswer`、`inline/complete`、`index/build`、`index/status`、`session/list`、`session/get`、`session/delete`、`session/search`、`memory/pending`、`memory/promote`、`memory/discard`、`usage/report`、`team/list`、`team/artifacts` |
+| Shell → Core | 通知 | `ide/hello`（握手：协议版本 + IDE 类型 + capabilities）、`settings/update`（模型/端点/MCP/语言变更即时下发）、`chat/cancel` |
+| Core → Shell | 通知 | 共 20 种：`core/hello`、`agent/ping`（3 s 心跳）、`session/indexProgress`、`index/progress`、`memory/pendingChanged`、`chat/token`、`chat/reasoning`（思考过程增量）、`chat/toolStart`、`chat/toolEnd`（按 `invocationId` 一条步骤）、`chat/notice`、`chat/subagent`、`chat/artifact`（黑板投稿）、`chat/todos`、`chat/finish`、`chat/error`、`tool/invoke`（Core 请求 Shell 执行工具）、`tool/cancel`（幂等取消，带 taskId / invocationId）、`agent/confirm`（弹确认；`kind="preapprove"` 为团队预审）、`ask/user`（模型提问）/ `ask/withdraw`（撤题） |
 
 帧格式是一行一个 JSON 对象：请求 `{id, method, params, ts}`，响应 `{id, ok, result}` 或
 `{id, ok, error:{code, message}}`；通知省略 `id`。项目根随 `chat/start` 的 `contextSnapshot.projectRoot`
@@ -109,6 +111,7 @@ workreport-intellij-plugin/
 │   ├── src/agent_core/
 │   │   ├── agent/                         # loop / scheduler / permissions / status / store / subagent
 │   │   │   │                              # + team（团队编排）/ blackboard（团队黑板）
+│   │   │   │                              # + execution（工具执行队列）/ change_summary（变更摘要 + 恢复核对）
 │   │   │   └── subagents_builtin/         # 角色：4 个只读 + 调研员/全栈/测试/审查
 │   │   ├── teams_builtin/                 # 团队定义：software-dev-team/TEAM.md
 │   │   ├── llm/                           # providers（openai_compat / ollama）+ 流式 / 裁剪 / FIM
@@ -119,22 +122,26 @@ workreport-intellij-plugin/
 │   │   ├── codeindex/                     # chunker / embeddings / SQLite 向量库
 │   │   ├── native/                        # Rust 门面 + 纯 Python 降级
 │   │   ├── rpc/server.py                  # JSON Lines 服务端（方法分发 + 事件推送）
+│   │   ├── rpc/tool_execution.py          # 分阶段执行预算 / invocationId / 副作用队列
+│   │   ├── rpc/change_review.py           # changes/* 账本 RPC（摘要、分片快照、Keep/Undo）
 │   │   └── protocol.py                    # 数据模型 / 信封 / 错误码
 │   ├── native/                            # Rust 扩展源码（pyo3 abi3 + tiktoken + tree-sitter）
-│   ├── tests/                             # unittest 套件（298 例）
+│   ├── tests/                             # unittest 套件（381 例）
 │   ├── scripts/                           # 10 个协议冒烟（CI 跑其中 9 个）+ 性能基线
 │   └── packaging/agent-core.spec          # PyInstaller 配置
 ├── src/main/java/com/workreport/
 │   ├── agent/rpc/                         # CoreProcess / JsonRpcConnection / AgentCoreService / PythonLocator
-│   ├── agent/tools/                       # File / Edit / Search / Git 工具 + 快照 + 写锁
-│   ├── agent/ui/                          # 工具窗口 / 会话标签条 / 输入区 / 设计令牌 / 块渲染 / 弹窗
+│   ├── agent/changes/                     # 变更账本：ChangeStore / ChangeJournal / ChangeExecutor / ChangeReview
+│   ├── agent/tools/                       # File / Edit / Search / Git 工具 + 快照 + 写锁 + 执行队列
+│   ├── agent/ui/                          # 工具窗口 / 会话标签条 / 输入区 / 待处理变更 / 设计令牌 / 块渲染
 │   ├── agent/inline/                      # 行内补全客户端
 │   └── plugin/                            # 模型列表设置页（settings/）+ 旧报告服务（legacy，未注册窗口）
 ├── src/main/kotlin/com/workreport/agent/inline/   # 平台 inline completion provider 实现
-├── vscode/                                # VS Code Shell（TS）：rpc / session / panel / tools / diff
+├── tests/java-core/                       # 纯 Java 逻辑单测（不依赖 IDE 平台，JDK 21 可跑）
+├── vscode/                                # VS Code Shell（TS）：rpc / session / panel / tools / changes / diff
 ├── scripts/                               # build_plugin / build_core / build_native / verify_all
-├── docs/                                  # Agent 重构详设 / 行内补全与语义索引 / vLLM 部署
-├── .github/workflows/ci.yml               # core / intellij / vscode / native / core-exe 五个 job
+├── docs/                                  # Agent 重构详设 / 编辑审阅与聊天详设 / UI 重做 / vLLM 部署
+├── .github/workflows/ci.yml               # core / shell-java / intellij / vscode / native / core-exe 六个 job
 ├── pom.xml                                # Maven：IntelliJ 平台依赖 + 插件打包
 └── README.md
 ```
@@ -209,7 +216,7 @@ powershell -File scripts/verify_all.ps1 -Native     # 先编译 Rust 扩展，�
 ### 面板
 
 - 底部 `AgentCoder` 工具窗口；顶部标签栏 `+` 新建会话（最多 8 个），`×` 关闭后右侧标签左移补位，会话编号归还并优先复用最小空号。
-- 输入区支持多行（`Enter` 发送 / `Shift+Enter` 换行）、拖动分隔条调高、附件内联文本、模型下拉、自动执行与停止。
+- 输入区支持多行（`Enter` 发送 / `Shift+Enter` 换行）、拖动分隔条调高、附件内联文本、模型下拉、编辑模式与停止。
 - 工具与子代理进度是**英文日志行**，插在对话流里：`read_file · src/main/App.java · done · 0.4s · 摘要`、`agent bug-hunter · qwen2.5-7b · done · 12.4s · 摘要`、`mcp server · tool · approval required`、`queued · waiting for session 2 · edit_file`；连续行合并为 `3 steps · running|done|failed`。`[提示] …` 与 `[错误:CODE] …` 仍是中文，因为内容来自 Core。
 - 模型的思考过程单独折成一行：`思考过程 · 12.4s · 3204 字`（英文 IDE 为 `Thinking`）。思考期间展开随到随看，正文一开始就收起，点标题展开**全文**（折叠只隐藏、不截断）；内容不进会话历史。
 - 多步任务会在对话区上方显示任务清单（模型经 `todo_write` 维护，`☐ / ◐ / ☑`），全部完成后自动折叠；清单随会话落盘，重开历史仍能看到。
@@ -221,14 +228,17 @@ powershell -File scripts/verify_all.ps1 -Native     # 先编译 Rust 扩展，�
 | 权限 | 工具 | 行为 |
 |---|---|---|
 | `auto` | `read_file`、`list_dir`、`search_code`、`git_log`、`git_diff`、`revert_file`、`diagnostics`、`todo_write`、`ask_user`、白名单内的 `run_command` | 直接执行 |
-| `preview` | `write_file`、`edit_file` | 先显示 diff 确认卡；勾选「自动执行」后跳过 |
-| `confirm` | `delete_file`、白名单外的 `run_command`、MCP 工具（服务器可配 `auto_approve`） | 每次询问；用户连续拒绝 3 次即终止当前任务 |
+| `preview` | `write_file`、`edit_file` | 取决于「编辑模式」：写入后审阅（默认）直接落盘并进入待处理变更；写入前预览仍先弹 diff 确认卡 |
+| `confirm` | `delete_file`、白名单外的 `run_command`、MCP 工具（服务器可配 `auto_approve`） | 每次询问；用户连续拒绝 3 次即终止当前任务。`delete_file` 在两种编辑模式下都单独确认 |
 
 终端命令的判定在 Core（`agent/commands.py`）：白名单前缀免确认，危险命令（`rm -rf`、`git push`、管道进解释器等）
 直接拒绝并告知模型改走 `delete_file`，其余命令弹确认。
 
-所有写操作先做内存快照；`revert_file` 按“最后一次修改”逐步回退。并行会话的写操作经
-`ProjectWriteGate` 在项目级串行，读与搜索不受影响。
+写入后审阅下，改动先落盘再进「待处理变更」：Diff 对比写入前与当前，保留只标记接受（不提交 Git），撤销要求文件仍是
+AI 写入后的内容；冲突（被手工改过）只提供 Diff / 打开 / 明确结束跟踪，不做强制覆盖。快照保存在项目之外的
+`dataDir/changes-v1`，不进项目 Git、不进聊天历史与搜索索引。
+
+副作用（写入 / 删除 / 命令）在项目级 FIFO 队列里串行，确认发生在写临界区之外，获批后重新校验；只读调用仍有界并行。
 
 ### 报告生成
 
@@ -282,10 +292,10 @@ timeout_sec: 200
 | 成员能力 | 可得工具 | 说明 |
 |---|---|---|
 | `readonly` | 读类工具 + `git_log` / `git_diff` | 与临时子代理同级 |
-| `write` | 读类 + `write_file` / `edit_file` / `revert_file` | 写仍走 diff 卡或预审豁免 |
+| `write` | 读类 + `write_file` / `edit_file` / `revert_file` | 写入后审阅下改动进「待处理变更」；写入前预览下需预审通过或逐次确认 |
 | `command` | 读类 + `run_command` | 命令判定仍在 Core（白名单 / 危险命令拒绝） |
 
-- **预审（D-A）**：实现阶段前调 `team_preapprove` 出一次卡（计划 + 涉及文件 + 首个 diff）；允许后本阶段的常规写入转为自动，
+- **预审（D-A）**：实现阶段前调 `team_preapprove` 出一次卡（计划 + 涉及文件 + 首个 diff）；允许后本阶段不再逐文件确认（写入后审阅下仍进「待处理变更」），
   删除与白名单外命令仍需逐次确认。未声明 `team` 能力的旧 Shell 收不到这张卡，退化为逐次确认。
 - **成本护栏**：单次最多 `team_max_members=4` 个成员，整轮最多 `team_turn_cap=12` 个成员任务。
 - **团队黑板**：`team_post` / `team_read` 传递交付物（`research` / `plan` / `impl` / `test` / `review` / `note`），
@@ -319,12 +329,12 @@ timeout_sec: 200
 | `search_code` | 正则搜索，返回文件与行号 | auto | 30 s |
 | `git_log` | 按日期区间取提交记录 | auto | 30 s |
 | `git_diff` | 工作区未提交变更 | auto | 30 s |
-| `write_file` | 新建或整体覆盖（先 diff 确认） | preview | 30 s |
-| `edit_file` | 精确文本替换，要求唯一匹配 | preview | 30 s |
-| `delete_file` | 删除文件 | confirm | 30 s |
+| `write_file` | 新建或整体覆盖（写入后审阅：直接落盘并记账；写入前预览：先弹 diff） | preview | 30 s |
+| `edit_file` | 精确文本替换，要求唯一匹配（权限同上） | preview | 30 s |
+| `delete_file` | 删除文件（两种编辑模式都确认） | confirm | 30 s |
 | `revert_file` | 按快照回退本会话对该文件的最后一次修改 | auto | 15 s |
 | `diagnostics` | 返回项目内的编译错误与告警（最多 50 条，可按路径过滤） | auto | 30 s |
-| `run_command` | 执行终端命令，输出截断到 8000 字符 | 白名单 auto，其余 confirm | 130 s |
+| `run_command` | 执行终端命令，输出截断到 8000 字符 | 白名单 auto，其余 confirm | 120 s（上限 600 s） |
 
 **Core 内置（本地执行）**：`semantic_search`、`build_index`、`memory_recall`、`memory_save`、
 `memory_delete`、`skill_list`、`skill_load`、`subagent_list`、`subagent_dispatch`、`todo_write`、`ask_user`，
@@ -351,21 +361,22 @@ powershell -File scripts/build_native.ps1
 
 | 产物 | 路径 | 说明 |
 |---|---|---|
-| 可安装 zip | `target/workreport-ai-assistant-3.3.3.zip` | 内置 `agent-core/agent-core.exe`，用户机器**不需要 Python** |
-| 插件 jar | `target/workreport-intellij-plugin-3.3.3.jar` | 插件本体，不含 Core 可执行文件 |
+| 可安装 zip | `target/workreport-ai-assistant-3.4.0.zip` | 内置 `agent-core/agent-core.exe`，用户机器**不需要 Python** |
+| 插件 jar | `target/workreport-intellij-plugin-3.4.0.jar` | 插件本体，不含 Core 可执行文件 |
 | Core 可执行文件 | `core/dist/agent-core.exe` | 也可单独被 `AGENT_CORE_EXE` 指定 |
 
 只跑 `mvn package` 而不先构建 Core 时，zip 不含可执行文件，插件会回退到开发模式（需要 Python + `AGENT_CORE_HOME`）。
 
-**CI**（`.github/workflows/ci.yml`，推送到 `develop` / `main` 或提 PR 时触发）五个 job：
+**CI**（`.github/workflows/ci.yml`，推送到 `develop` / `master` 或提 PR 时触发）六个 job：
 
 | job | 矩阵 | 内容 |
 |---|---|---|
 | `core` | Ubuntu + Windows × Python 3.9 / 3.12 | 单测 + 9 个协议冒烟（tools / memory / mcp / subagent / command / todos / v3 / ask / team） |
-| `intellij` | Ubuntu + JDK 25 | `mvn -DskipTests compile` |
-| `vscode` | Node 18 + Python 3.11 | 编译 + `npm run smoke` |
+| `shell-java` | Ubuntu + Windows × JDK 21 | `tests/java-core` 的纯逻辑单测（不依赖 IDE 平台） |
+| `intellij` | Ubuntu + JDK 25 | `mvn test`（插件单测）+ `mvn -DskipTests package` |
+| `vscode` | Ubuntu + Windows，Node 18 + Python 3.11 | `npm test` + `check:settings` + `smoke` + `smoke:lifecycle` |
 | `native` | Ubuntu / Windows | 编译 Rust 扩展，并以 `AGENT_CORE_EXPECT_RUST=1` 跑单测 |
-| `core-exe` | Windows | PyInstaller 打包 → `--help` / `--native-info` 自检 → 校验 zip 内确实含 `agent-core.exe` |
+| `core-exe` | Windows | PyInstaller 打包 → `--help` / `--version` / `--native-info` 自检 → 校验 zip 内确实含 `agent-core.exe` |
 
 ---
 
@@ -373,18 +384,18 @@ powershell -File scripts/build_native.ps1
 
 | 项 | 当前值 |
 |---|---|
-| 插件版本 | 3.3.3 |
+| 插件版本 | 3.4.0 |
 | 目标平台（编译用） | `intellij.version = 263.7307.259`（2026.3） |
 | 安装区间 | `since-build=252` / `until-build=263.*`（2025.2 ~ 2026.3） |
 | Kotlin | `2.4.21-RC`（平台内置 `kotlin-stdlib` 版本），必须与目标平台一致 |
 | VS Code | `^1.85.0` |
-| 验收基线 | Core 单测 **298 例**（跳过 1 个平台相关用例）、9 个协议冒烟 PASS、VS Code 编译与冒烟 PASS、IntelliJ 编译通过、渲染器与图标资源单测 **15 例**（`MarkdownParserTest` + `UiIconsResourceTest`） |
+| 验收基线 | Core 单测 **381 例**（跳过 1 个平台相关用例）、9 个协议冒烟 PASS；`tests/java-core` **117 例**、插件 `mvn test` **144 例**（含变更账本 / 执行队列 / 命令进程用例）、`mvn -DskipTests package` 通过；VS Code `npm test` **147 例** + `check:settings` 17 字段 + `smoke` / `smoke:lifecycle` PASS；`scripts/verify_all.ps1` → **VERIFY ALL PASS** |
 | 性能基线 | 冷启动 343~398 ms、空闲 RSS 97.4~97.7 MB、单轮 20.6~22.1 ms、千条会话列表 105~110 ms；传输层 800 段流式 = 1601 帧 / 152.8 KB，JSON 编解码仅占墙钟 2.0%（`core/scripts/bench_core.py`） |
 
 升级平台时 `pom.xml` 的 `intellij.version`、`kotlin.version` 与 `plugin.xml` 的 `since-build` /
 `until-build` 必须一起改；版本号规则与多版本测试方法见 [COMPATIBILITY.md](COMPATIBILITY.md)。
 
-### 版本演进（v2.0 → v3.3.3）
+### 版本演进（v2.0 → v3.4.0）
 
 | 版本 | 提交 | 主要变更 |
 |---|---|---|
@@ -417,6 +428,7 @@ powershell -File scripts/build_native.ps1
 | v3.3.1 | 3.3.0 之后 | 维护构建：功能与 3.3.0 一致，仅版本号递增（`pom.xml` / `plugin.xml` / 内置 Core 同步 3.3.1），用于 Marketplace 重新发布 |
 | v3.3.2 | 3.3.1 之后 | 修复：任务清单进度不回写、对话区「回到底部」胶囊点击无效；新增任务级诊断日志（`~/.agent/logs/tasks`） |
 | v3.3.3 | 3.3.2 之后 | 修复长任务被误停：停止键保护窗口、关标签确认、`chat/cancel` 来源落日志 |
+| v3.4.0 | 3.3.3 之后 | 变更审阅（after_apply + 变更账本 + Keep/Undo）、工具执行重构、回答语言 auto/zh-CN/en |
 
 M1–M8 的从零落地集中在 `a49411f` ~ `47eafe6`；更早的 `bf89f58` 是重构前最后一次 CDN 下载修复。
 
@@ -429,6 +441,7 @@ M1–M8 的从零落地集中在 `a49411f` ~ `47eafe6`；更早的 `bf89f58` 是
 | [USER_GUIDE.md](USER_GUIDE.md) | 面向使用者的完整手册：安装、首次配置、面板、状态行、行内补全、语义索引、报告 Skill、MCP、子代理、FAQ |
 | [CHANGELOG.md](CHANGELOG.md) | 各版本变更（与 `plugin.xml` 的 `change-notes` 一致，发版时同步到 Marketplace） |
 | [docs/AGENT_REFACTOR_DETAILED_DESIGN.md](docs/AGENT_REFACTOR_DETAILED_DESIGN.md) | Agent 重构详设：分层、协议、工具、记忆、Skill、MCP、子代理逐项设计与 M1–M8 验收 |
+| [docs/EDIT_REVIEW_AND_CHAT_DETAILED_DESIGN.md](docs/EDIT_REVIEW_AND_CHAT_DETAILED_DESIGN.md) | 3.4.0 编辑审阅与聊天体验：after_apply 账本、工具执行分阶段预算、回答语言与双端验收 |
 | [docs/ROADMAP_TO_3.0.md](docs/ROADMAP_TO_3.0.md) | 升级路线详设：v2.4.10 → v3.0.0 每个版本的改动位置、协议字段、兼容性与验收标准 |
 | [docs/INLINE_COMPLETION_AND_SEMANTIC_INDEX.md](docs/INLINE_COMPLETION_AND_SEMANTIC_INDEX.md) | 行内补全全链路（FIM 报文 / sanitize / 超时降级）与语义索引原理、调试手册 |
 | [docs/VLLM_DEPLOYMENT_GUIDE.md](docs/VLLM_DEPLOYMENT_GUIDE.md) | vLLM / 昇腾部署 27B 模型与工具调用参数 |
@@ -446,7 +459,7 @@ M1–M8 的从零落地集中在 `a49411f` ~ `47eafe6`；更早的 `bf89f58` 是
 - **密钥加密**：IntelliJ 端 API Key 存 PasswordSafe（按模型名分开），不写进 `workReportSettings.xml`。
 - **数据可控**：会话、记忆、索引全部落在本机 `~/.agent/` 与项目内 `.agent/`；删除即释放。
 - **透明外发**：只有对话内容、被工具读取的代码片段、补全所需的光标前后文会发给模型端点；不上传项目全量代码。
-- **写操作可控**：diff 确认与自动执行可随时切换，每次写前留快照可逐步回退，并行会话的写操作在项目级排队。
+- **写操作可控**：编辑模式可随时在「写入后审阅」（默认，改动进待处理变更，可 Diff / 保留 / 撤销）与「写入前预览」之间切换；账本按项目存字节级快照，并行会话的写操作在项目级排队。
 
 ---
 

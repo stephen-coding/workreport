@@ -3,6 +3,20 @@
 Mirror of `plugin.xml` `<change-notes>`: every released version gets one section here, and the
 Marketplace entry is copied from it. Core, Shell and VS Code Shell share the numbered release.
 
+## 3.4.0
+
+变更审阅：写入默认先落盘再审阅（Diff / 保留 / 撤销），并重构工具执行与回答语言。两个客户端（IntelliJ / VS Code）同步改造，保留 Core 决策、IDE Shell 写文件的架构。
+
+- **编辑审阅模式**：默认 `after_apply`——写入直接落盘并记账，改动进入「待处理变更」，可 Diff / 保留 / 撤销；`before_apply` 保留为可选模式（每次写入先弹 diff 确认）。两种模式下 `delete_file` 都单独确认；旧开关 `autoAcceptEdits` 自动迁移并提示一次，Core 未声明 `change-review-v1` 时如实退回「写入前预览」，不静默写入。
+- **变更账本（`changes-v1`）**：双端各在项目 dataDir 保存 manifest 与 SHA-256 原始字节快照（单项 4 MiB、项目 256 MiB、终结记录保留 14 天）；跨轮同路径保留首个 before 与最新 after。`prepared` 崩溃恢复按当前字节判定 applied / aborted / recovery_conflict，不自动续写；Keep 只标记接受、不提交 Git，Undo 要求当前内容等于 AI after 且无 dirty 文档。
+- **变更面板与 Diff**：新增 IntelliJ `ChangesPanel`（最多 5 行内部滚动，A/M/D 徽标 + 省略路径 + `+n/-m` + 状态）与 VS Code 变更区；pending 出 Diff/Keep/Undo，conflict 出 Diff/结束跟踪（非删除再加打开），prepared/recovery_conflict 只出 Diff/打开。Diff 左侧为写入前快照、右侧为当前内容，Diff 与「打开文件」在忙碌时仍可用，只禁账本动作。
+- **工具执行重构**：副作用顺序屏障（只读调用有界并行，写入/删除/命令独立成屏障，失败后剩余调用标记 SKIPPED_AFTER_FAILURE）；每次执行新增 `invocationId` 贯穿开始/进度/结束与账本；分阶段计时（接收 10s / 排队 900s / 确认 1800s / 执行 30s，命令默认 120s、上限 600s）；`tool/cancel` 幂等取消，同 `invocationId` 同参重复请求返回缓存；双端项目级 FIFO 队列，确认移出写临界区，获批后重新校验。
+- **回答语言**：新增 `response_language`（`auto` / `zh-CN` / `en`）与 `ui_locale`。`auto` 跟随用户最新消息的自然语言，判断不出时用界面语言兜底，用户明确的语言要求始终最高优先；语言规则注入 system prompt 并传播到主代理、子代理与团队成员，代码、命令、路径、JSON 键名与错误原文不翻译。
+- **聊天体验**：工具过程改为按 `invocationId` 的一条步骤（`tool · 参数 · 1.2s · 摘要 · 错误码 · 状态`），排队/等待/执行/取消/未执行分别展示；两端补齐 reasoning 与 `ask/user`（多选 + 自由输入 + 跳过 + 超时收起）；VS Code 新增 `strings.ts` 中英对照，界面随 IDE 语言切换，设置项与 IntelliJ 对齐 17 项。
+- **兼容**：`protocolVersion` 保持 1.0，新增可选能力 `tool-lifecycle-v2` / `change-review-v1`，双方声明才启用；旧 Shell 不下发新字段时 Core 用默认值（`auto` + `zh-CN`），旧 Core 忽略多余字段，两端可各自升级。会话删除前若仍有未决变更会被阻止并提供查看入口。
+- **验证**：Core `unittest` **381 例**（跳过 1）、9 个协议冒烟全过；`tests/java-core` 纯逻辑单测 **117 例**；插件 `mvn test` **144 例**（含 `AgentBundleParityTest`、`ResponseLanguageTest`、`EditReviewModeTest` 及变更账本/执行队列/命令进程用例）与 `mvn -DskipTests package` 通过；VS Code `npm test` **147 例**、`check:settings` 17 字段一致、`smoke` 与 `smoke:lifecycle` 通过；`scripts/verify_all.ps1` → **VERIFY ALL PASS**。CI 新增 `shell-java` 作业与 VS Code 双平台矩阵，intellij 作业改为真正运行 test + package。
+- **版本号收口**：`pom.xml`、`plugin.xml` 与内置 Core 可执行文件同步 3.4.0（`agent-core --version` 与 `core/hello.coreVersion` 都应是 3.4.0）。
+
 ## 3.3.3
 
 3.3.3 修复长任务被误停：停止键增加保护窗口，关闭运行中标签先确认，中断来源全程可追溯。
