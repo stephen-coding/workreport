@@ -19,14 +19,16 @@ from typing import Any, Dict, Iterator, List, Optional
 from agent_core.agent.session import Session, make_title
 from agent_core.agent.todos import normalize_todos
 from agent_core.agent.blackboard import normalize_artifacts
-from agent_core.protocol import Message, Role, ToolCall
+from agent_core.agent.change_summary import normalize_summary
+from agent_core.protocol import Message, Role, RpcError, ToolCall
 
 LOGGER = logging.getLogger(__name__)
 
 # v2 adds the task checklist; v3 adds the team blackboard (artifacts + team runs).
 # Older files simply have no ``artifacts`` / ``teamRuns`` key and read as empty lists.
 # v2 增加任务清单；v3 增加团队黑板（artifacts + teamRuns）。旧文件缺这些键时读为空列表。
-STORE_VERSION = 3
+# v4 增加本地账本摘要缓存；文件恢复始终以 Shell 账本为准。
+STORE_VERSION = 4
 # Newest messages kept on disk: enough to resume a long conversation, small enough
 # that the file stays a few hundred KB.  Trimming keeps whole rounds (see save()).
 MAX_MESSAGES = 240
@@ -96,6 +98,12 @@ class SessionStore:
         session.todos = normalize_todos(data.get("todos"))
         session.artifacts = normalize_artifacts(data.get("artifacts"))
         session.team_runs = _normalise_records(data.get("teamRuns"))
+        if data.get("reviewSummary") is not None:
+            try:
+                session.review_summary = normalize_summary(data["reviewSummary"])
+            except RpcError:
+                session.review_error = True
+                LOGGER.warning("invalid review summary in session %s; awaiting shell reconciliation", session_id)
         for raw in data.get("messages") or []:
             message = _decode(raw)
             if message is not None:
@@ -103,7 +111,9 @@ class SessionStore:
         return session
 
     def save(self, session: Session) -> None:
-        if not session.messages:
+        if session.review_error:
+            raise RpcError("REVIEW_SYNC_REQUIRED", "摘要损坏时保留原会话文件，等待 Shell 重新核对。")
+        if not session.messages and session.review_summary is None:
             return
         messages = session.messages[-MAX_MESSAGES:]
         # Never start with a tool result whose assistant message was trimmed away.
@@ -118,6 +128,7 @@ class SessionStore:
             "todos": session.todos,
             "artifacts": session.artifacts,
             "teamRuns": session.team_runs,
+            "reviewSummary": normalize_summary(session.review_summary) if session.review_summary is not None else None,
         }
         path = self._path(session.session_id)
         tmp = path.with_name(path.name + ".tmp")

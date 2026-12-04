@@ -93,7 +93,7 @@ class TestSessionPersistence(unittest.TestCase):
         self.store.save(session)
 
         restored = self.store.load("bb#1")
-        self.assertEqual(STORE_VERSION, 3)
+        self.assertEqual(STORE_VERSION, 4)
         self.assertEqual(len(restored.artifacts), 1)
         self.assertEqual(restored.artifacts[0]["authorRole"], "调研员")
         self.assertEqual(restored.team_runs[0]["teamRunId"], "t1")

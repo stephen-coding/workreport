@@ -11,7 +11,8 @@ import time
 from typing import Awaitable, Callable, List, Optional
 
 from agent_core import diagnostics
-from agent_core.protocol import ToolCall, ToolResult
+from agent_core.agent.execution import activity, wait_active
+from agent_core.protocol import ErrorCode, ToolCall, ToolEffect, ToolResult
 from agent_core.tools.registry import ToolRegistry
 
 LOGGER = logging.getLogger(__name__)
@@ -60,6 +61,18 @@ class ToolScheduler:
         diagnostics.emit("tools_batch", count=len(calls),
                          names=diagnostics.brief([call.name for call in calls]))
 
+        async def finish(call: ToolCall, result: ToolResult) -> ToolResult:
+            result.invocation_id = call.invocation_id
+            if result.state is None:
+                result.state = "succeeded" if result.ok else "failed"
+            if on_end is not None:
+                await on_end(call, result)
+            return result
+
+        async def skipped(call: ToolCall, code: str, message: str) -> ToolResult:
+            return await finish(call, ToolResult(tool_call_id=call.id, ok=False,
+                                                error=message, error_code=code, state="skipped"))
+
         async def run_one(call: ToolCall) -> ToolResult:
             tool_def = self.registry.get(call.name)
             if tool_def is None:
@@ -67,12 +80,14 @@ class ToolScheduler:
                 LOGGER.warning("unknown tool %r requested; available: %s", call.name,
                                ", ".join(self.registry.names()[:MAX_NAME_HINTS]) or "none")
                 self._record(call.name, False, None, 0, "unknown tool")
-                return ToolResult(tool_call_id=call.id, ok=False, error=error)
+                return await finish(call, ToolResult(tool_call_id=call.id, ok=False,
+                                                     error=error, error_code=ErrorCode.TOOL_NOT_FOUND))
             handler = self.registry.handler(call.name)
             if handler is None:
                 LOGGER.warning("tool %s has no handler", call.name)
                 self._record(call.name, False, None, 0, "no handler")
-                return ToolResult(tool_call_id=call.id, ok=False, error="工具未实现: " + call.name)
+                return await finish(call, ToolResult(tool_call_id=call.id, ok=False,
+                                                     error="工具未实现: " + call.name))
 
             async with semaphore:
                 if on_start is not None:
@@ -86,9 +101,18 @@ class ToolScheduler:
                 diagnostics.emit("tool_start", tool=call.name, call=call.id,
                                  remote=getattr(tool_def, "remote", False),
                                  args=diagnostics.brief(call.arguments))
+                async def execute_local():
+                    if call.name in ("subagent_dispatch", "team_dispatch"):
+                        return await handler(call)
+                    with activity():
+                        return await handler(call)
+
                 error_text = ""
                 try:
-                    result = await asyncio.wait_for(handler(call), timeout=tool_def.timeout_sec)
+                    if getattr(handler, "manages_timeout", False):
+                        result = await handler(call)
+                    else:
+                        result = await wait_active(execute_local(), timeout=tool_def.timeout_sec)
                 except asyncio.TimeoutError:
                     error_text = "工具执行超时（%g 秒）" % tool_def.timeout_sec
                     LOGGER.warning("tool %s timed out after %gs (remote=%s)",
@@ -97,8 +121,13 @@ class ToolScheduler:
                     diagnostics.emit("tool_timeout", tool=call.name, call=call.id,
                                      timeoutSec=tool_def.timeout_sec,
                                      remote=getattr(tool_def, "remote", False))
-                    result = ToolResult(tool_call_id=call.id, ok=False, error=error_text)
-                except asyncio.CancelledError:
+                    result = ToolResult(tool_call_id=call.id, ok=False, error=error_text,
+                                        error_code=ErrorCode.TOOL_TIMEOUT)
+                except asyncio.CancelledError as exc:
+                    result = getattr(exc, "tool_result", None) or ToolResult(
+                        tool_call_id=call.id, ok=False, error="工具已取消",
+                        error_code=ErrorCode.CANCELLED, state="cancelled")
+                    await finish(call, result)
                     raise
                 except Exception as exc:  # pragma: no cover - defensive
                     error_text = str(exc)
@@ -107,34 +136,45 @@ class ToolScheduler:
                 elapsed_ms = int((time.monotonic() - started) * 1000)
 
             self._record(call.name, result.ok, result.content, elapsed_ms, result.error)
-            if on_end is not None:
-                await on_end(call, result)
-            return result
+            return await finish(call, result)
 
-        results = {}
+        def effect(call: ToolCall) -> ToolEffect:
+            definition = self.registry.get(call.name)
+            return definition.effect if definition is not None else ToolEffect.SIDE_EFFECT
 
-        def run_batch(batch: List[ToolCall]):
-            return asyncio.gather(*(run_one(call) for call in batch))
+        interactive = [index for index, call in enumerate(calls)
+                       if call.name in INTERACTIVE_TOOLS or effect(call) == ToolEffect.INTERACTIVE]
+        if interactive:
+            results: List[Optional[ToolResult]] = [None] * len(calls)
+            for index in interactive:
+                results[index] = await run_one(calls[index])
+            for index, call in enumerate(calls):
+                if results[index] is None:
+                    results[index] = await skipped(call, ErrorCode.DEFERRED_AFTER_ASK,
+                                                  "用户已回答提问，请根据答案重新规划并发起调用。")
+            return list(results)
 
-        def store(calls_batch: List[ToolCall], batch_results) -> None:
-            for call, call_result in zip(calls_batch, batch_results):
-                results[call.id] = call_result
-
-        interactive = [call for call in calls if call.name in INTERACTIVE_TOOLS]
-        rest = [call for call in calls if call.name not in INTERACTIVE_TOOLS]
-
-        # Interactive tools run first and alone; the rest still run in parallel after.
-        # 交互式工具先单独跑完，其余工具再并行执行。
-        for call in interactive:
-            store([call], await run_batch([call]))
-        if rest:
-            store(rest, await run_batch(rest))
-
-        # Keep the caller's order: it zips results back onto the assistant message.
-        # 按调用方给的顺序返回：loop 会把它和 assistant 消息里的 tool_calls 一一对应。
-        return [results[call.id] if call.id in results
-                else ToolResult(tool_call_id=call.id, ok=False, error="工具未执行")
-                for call in calls]
+        results = []
+        index = 0
+        failed_barrier = False
+        while index < len(calls):
+            call = calls[index]
+            if failed_barrier:
+                results.append(await skipped(call, ErrorCode.SKIPPED_AFTER_FAILURE,
+                                             "前序副作用操作失败；已保留成功改动，请重新读取并规划。"))
+                index += 1
+            elif effect(call) == ToolEffect.READ_ONLY:
+                end = index + 1
+                while end < len(calls) and effect(calls[end]) == ToolEffect.READ_ONLY:
+                    end += 1
+                results.extend(await asyncio.gather(*(run_one(item) for item in calls[index:end])))
+                index = end
+            else:
+                result = await run_one(call)
+                results.append(result)
+                failed_barrier = not result.ok
+                index += 1
+        return results
 
     @staticmethod
     def _record(tool: str, ok: bool, content: Optional[str], elapsed_ms: int,

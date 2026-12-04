@@ -3,11 +3,14 @@
 import asyncio
 import logging
 import time
+import uuid
 from collections import Counter
 from typing import Awaitable, Callable, Optional
 
 from agent_core import diagnostics
 from agent_core.agent.compression import compress_tool_output
+from agent_core.agent.change_summary import review_context
+from agent_core.agent.execution import activity, current_execution
 from agent_core.agent.permissions import PermissionTracker
 from agent_core.agent.scheduler import ToolScheduler
 from agent_core.agent.session import Session
@@ -36,6 +39,30 @@ SYSTEM_PROMPT = (
 ToolStartCallback = Callable[[ToolCall], Awaitable[None]]
 ToolEndCallback = Callable[[ToolCall, ToolResult], Awaitable[None]]
 NoticeCallback = Callable[[str], Awaitable[None]]
+
+# Language policy: an explicit setting wins; "auto" follows the user's own wording and falls
+# back to the shell's locale. Code, commands, paths, JSON keys and raw errors are never
+# translated, and an explicit request in the conversation outranks every rule here.
+# 语言策略：显式设置优先；auto 跟随用户措辞并以界面语言兜底。代码、命令、路径、JSON 键名与
+# 错误原文一律不翻译；对话里用户明确提出的语言要求高于本规则。
+LANGUAGE_RULES = {
+    "zh-CN": "始终使用简体中文回答。",
+    "en": "Always answer in English.",
+}
+
+
+def language_instruction(config: ChatConfig) -> str:
+    """One prompt paragraph that pins the answer language for this turn."""
+    configured = (config.response_language or "auto").strip()
+    if configured in LANGUAGE_RULES:
+        rule = LANGUAGE_RULES[configured]
+    elif (config.ui_locale or "").lower().startswith("zh"):
+        rule = "用与用户最新一条消息相同的自然语言回答；无法判断时使用简体中文。"
+    else:
+        rule = ("Answer in the same natural language as the user's latest message; "
+                "when it is unclear, use English.")
+    return ("语言：用户明确的语言要求最高。" + rule
+            + "代码、命令、路径、JSON 键名与错误原文保留原样，不翻译。")
 
 # Stop the turn once the model kept asking for a tool that does not exist.
 # Without this, a model that insists on "bash" burns the whole iteration budget
@@ -119,6 +146,10 @@ async def run_chat(
     # 最近一次回写清单的轮次；0 表示本轮还没写过。
     todo_round = 0
     system_prompt = base_prompt or SYSTEM_PROMPT
+    # Applies to the main agent, every subagent and every team member: they all run through
+    # this loop with the task-level config, so one rule keeps the whole turn in one language.
+    # 主代理、子代理与团队成员都走这个循环并共享任务级配置，一条规则就能统一整轮的语言。
+    system_prompt += "\n\n" + language_instruction(config)
     # The roster is generated from the loaded SUBAGENT.md files, so adding a role
     # never means touching this loop; the main agent just learns it can delegate.
     # 角色清单由加载器生成后注入：主代理因此知道自己可以编排哪些专家。
@@ -137,7 +168,9 @@ async def run_chat(
         trace = diagnostics.current()
         if trace is not None:
             trace.count("rounds")
-        messages = [Message(role=Role.SYSTEM, content=system_prompt)] + session.messages
+        review = review_context(session.review_summary or current_execution.get().review_summary)
+        prompt = system_prompt + ("\n\n" + review if review else "")
+        messages = [Message(role=Role.SYSTEM, content=prompt)] + session.messages
         messages = trim_history(messages, budget_for(config.context_window))
         if not any(m.role == Role.USER for m in messages):
             # vLLM answers 400 "No user query found in messages." when no user role
@@ -159,14 +192,15 @@ async def run_chat(
             messages.append(Message(role=Role.USER, content=status))
         started = time.monotonic()
         try:
-            result = await provider.chat_stream(
-                messages,
-                tools=tools,
-                config=config,
-                on_token=emit_token,
-                on_tool_call=_noop_tool_call,
-                on_reasoning=on_reasoning,
-            )
+            with activity():
+                result = await provider.chat_stream(
+                    messages,
+                    tools=tools,
+                    config=config,
+                    on_token=emit_token,
+                    on_tool_call=_noop_tool_call,
+                    on_reasoning=on_reasoning,
+                )
         except asyncio.CancelledError:
             diagnostics.emit("llm_cancel", round=round_index + 1,
                              elapsedMs=int((time.monotonic() - started) * 1000))
@@ -201,6 +235,15 @@ async def run_chat(
 
         # One tool round: keep the assistant message with calls, then the results.
         # 一轮工具调用：保留含 tool_calls 的 assistant 消息，再注入工具结果。
+        seen_ids = set()
+        calls = []
+        for call in result.tool_calls:
+            call_id = call.id
+            if not call_id or call_id in seen_ids:
+                call_id = "call_" + uuid.uuid4().hex
+            seen_ids.add(call_id)
+            calls.append(call.model_copy(update={"id": call_id, "invocation_id": uuid.uuid4().hex}))
+        result.tool_calls = calls
         session.append(Message(role=Role.ASSISTANT, content=result.content,
                                 tool_calls=result.tool_calls))
         stats.record_calls(result.tool_calls)
@@ -214,7 +257,8 @@ async def run_chat(
                 content = compress_tool_output(call.name, tool_result.content or "",
                                                _tool_path(call))
             else:
-                content = "ERROR: " + (tool_result.error or "tool failed")
+                content = "ERROR: " + (tool_result.error_code or "TOOL_FAILED") + ": " + (
+                    tool_result.error or "tool failed")
             session.append(Message(role=Role.TOOL, tool_call_id=call.id,
                                    name=call.name, content=content))
             stats.record_result(call, tool_result.ok, tool_result.error or "")

@@ -32,10 +32,17 @@ class Permission(str, Enum):
     CONFIRM = "confirm"
 
 
+class ToolEffect(str, Enum):
+    READ_ONLY = "read_only"
+    INTERACTIVE = "interactive"
+    SIDE_EFFECT = "side_effect"
+
+
 class ToolCall(BaseModel):
     id: str
     name: str
     arguments: Dict[str, Any] = Field(default_factory=dict)
+    invocation_id: str = Field(default_factory=lambda: uuid.uuid4().hex, exclude=True)
 
 
 class Message(BaseModel):
@@ -54,6 +61,7 @@ class ToolDef(BaseModel):
     timeout_sec: float = 30.0
     max_concurrency: int = 4
     remote: bool = True
+    effect: ToolEffect = ToolEffect.SIDE_EFFECT
 
 
 class ToolResult(BaseModel):
@@ -61,6 +69,11 @@ class ToolResult(BaseModel):
     ok: bool
     content: Optional[str] = None
     error: Optional[str] = None
+    error_code: Optional[str] = None
+    invocation_id: Optional[str] = None
+    state: Optional[str] = None
+    change_refs: List[str] = Field(default_factory=list)
+    file_revision: Optional[str] = None
 
 
 class ChatConfig(BaseModel):
@@ -77,6 +90,9 @@ class ChatConfig(BaseModel):
     tool_concurrency: int = 4
     subagent_concurrency: int = 3
     embedding_model: str = "nomic-embed-text"
+    response_language: str = "auto"
+    ui_locale: str = "zh-CN"
+    edit_review_mode: str = "after_apply"
     mcp_servers: List[Dict[str, Any]] = Field(default_factory=list)
     # Empty means "use agent_core.agent.commands.DEFAULT_ALLOWLIST"; the shells
     # send their own list when the user overrides it.
@@ -117,6 +133,9 @@ class ErrorCode:
     CANCELLED = "CANCELLED"
     CONTEXT_OVERFLOW = "CONTEXT_OVERFLOW"
     RATE_LIMITED = "RATE_LIMITED"
+    SESSION_BUSY = "SESSION_BUSY"
+    DEFERRED_AFTER_ASK = "DEFERRED_AFTER_ASK"
+    SKIPPED_AFTER_FAILURE = "SKIPPED_AFTER_FAILURE"
 
 
 class RpcError(Exception):

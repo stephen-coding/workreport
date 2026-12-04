@@ -21,7 +21,8 @@ def _schema(properties: Dict[str, Any], required: List[str] = None) -> Dict[str,
 SHELL_TOOLS: List[ToolDef] = [
     ToolDef(
         name="read_file",
-        description="读取项目文件内容。可选行范围（1 起始，含两端）。返回带行号的文本；超大文件会截断。",
+        description=("读取项目文本文件并记录本任务、本代理的文件版本。可选行范围（1 起始，含两端），返回带行号的文本。"
+                     "超过 4 MiB、二进制或未保存文档会拒绝读取；读取失败不能视为空文件。"),
         parameters=_schema(
             {
                 "path": {"type": "string", "description": "文件路径，相对项目根或绝对路径"},
@@ -81,11 +82,15 @@ SHELL_TOOLS: List[ToolDef] = [
     ),
     ToolDef(
         name="write_file",
-        description="新建或整体覆盖文件。执行前会向用户展示 diff 确认；文本内容需完整。",
+        description=("新建或整体覆盖文本文件，内容需完整。覆盖已有文件前必须由本代理 read_file，"
+                     "或提供已知原始字节的 expected_hash；新建时路径必须不存在。"
+                     "按有效权限进行预览确认，成功写入记入持久化变更账本；版本变化时须重新读取。"),
         parameters=_schema(
             {
                 "path": {"type": "string", "description": "文件路径，相对项目根或绝对路径"},
                 "content": {"type": "string", "description": "完整文件内容"},
+                "expected_hash": {"type": "string", "pattern": "^[a-f0-9]{64}$",
+                                  "description": "可选：修改前原始文件字节的 SHA-256；省略时使用本代理最近读取或成功编辑的版本"},
             },
             ["path", "content"],
         ),
@@ -96,7 +101,8 @@ SHELL_TOOLS: List[ToolDef] = [
         name="edit_file",
         description=(
             "在已有文件中做精确文本替换。old_string 必须与文件内容完全一致（含缩进）且唯一，"
-            "否则先用 read_file 确认；replace_all=true 时替换全部匹配。"
+            "replace_all=true 时替换全部匹配。修改前必须由本代理 read_file，或提供原始字节的 expected_hash；"
+            "文件版本变化时须重新读取，不能用旧片段盲目重试。"
         ),
         parameters=_schema(
             {
@@ -104,6 +110,8 @@ SHELL_TOOLS: List[ToolDef] = [
                 "old_string": {"type": "string", "description": "待替换的原文片段"},
                 "new_string": {"type": "string", "description": "替换后的新片段"},
                 "replace_all": {"type": "boolean", "description": "是否替换全部匹配，默认 false"},
+                "expected_hash": {"type": "string", "pattern": "^[a-f0-9]{64}$",
+                                  "description": "可选：修改前原始文件字节的 SHA-256；省略时使用本代理最近读取或成功编辑的版本"},
             },
             ["path", "old_string", "new_string"],
         ),
@@ -112,9 +120,12 @@ SHELL_TOOLS: List[ToolDef] = [
     ),
     ToolDef(
         name="delete_file",
-        description="删除文件。执行前需用户确认。",
+        description=("删除文件，始终需要用户确认。删除前必须由本代理 read_file，或提供原始字节的 expected_hash。"
+                     "文件版本变化时须重新读取；成功删除记入持久化变更账本。"),
         parameters=_schema(
-            {"path": {"type": "string", "description": "要删除的文件路径"}},
+            {"path": {"type": "string", "description": "要删除的文件路径"},
+             "expected_hash": {"type": "string", "pattern": "^[a-f0-9]{64}$",
+                               "description": "可选：删除前原始文件字节的 SHA-256；省略时使用本代理最近读取或成功编辑的版本"}},
             ["path"],
         ),
         permission=Permission.CONFIRM,
@@ -122,7 +133,8 @@ SHELL_TOOLS: List[ToolDef] = [
     ),
     ToolDef(
         name="revert_file",
-        description="撤销本会话中对某个文件做过的最后一次修改（基于内存快照）。",
+        description=("基于持久化变更日志，恢复本会话待处理文件的最后一次成功编辑。"
+                     "不能撤销已 Keep 的记录或其他会话的改动；当前文件或未保存文档发生变化时拒绝覆盖。"),
         parameters=_schema(
             {"path": {"type": "string", "description": "要回退的文件路径"}},
             ["path"],
@@ -166,7 +178,7 @@ SHELL_TOOLS: List[ToolDef] = [
         # Fallback only: the server rewrites this per call from the command policy.
         # 这里的 permission 只是兜底值，实际下发的是 server 按白名单计算出的生效值。
         permission=Permission.CONFIRM,
-        timeout_sec=130,
+        timeout_sec=120,
     ),
 ]
 
@@ -174,8 +186,9 @@ SHELL_TOOLS: List[ToolDef] = [
 class RemoteToolProxy:
     """Adapts a shell-side tool into a registry handler."""
 
-    def __init__(self, invoke: InvokeFn) -> None:
+    def __init__(self, invoke: InvokeFn, manages_timeout: bool = False) -> None:
         self._invoke = invoke
+        self.manages_timeout = manages_timeout
 
     async def __call__(self, call: ToolCall) -> ToolResult:
         return await self._invoke(call)

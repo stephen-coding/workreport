@@ -138,7 +138,7 @@ class TestHandler(unittest.IsolatedAsyncioTestCase):
 
 
 class TestInteractiveScheduling(unittest.IsolatedAsyncioTestCase):
-    async def test_ask_user_runs_alone_before_the_rest(self):
+    async def test_ask_user_requires_replanning_before_edits(self):
         registry = ToolRegistry()
         events = []
 
@@ -165,9 +165,11 @@ class TestInteractiveScheduling(unittest.IsolatedAsyncioTestCase):
         results = await ToolScheduler(registry, max_concurrency=4).run_parallel(calls)
 
         # The question must be over before any edit starts, and results keep call order.
-        self.assertEqual(events, ["ask:start", "ask:end", "edit:start", "edit:start"])
+        self.assertEqual(events, ["ask:start", "ask:end"])
         self.assertEqual([r.tool_call_id for r in results], ["c1", "c2", "c3"])
         self.assertEqual(results[1].content, "answered")
+        self.assertEqual(results[0].error_code, "DEFERRED_AFTER_ASK")
+        self.assertEqual(results[2].error_code, "DEFERRED_AFTER_ASK")
 
 
 if __name__ == "__main__":

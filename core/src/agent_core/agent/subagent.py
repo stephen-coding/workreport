@@ -30,11 +30,14 @@ import json
 import logging
 import os
 import time
+import uuid
+from dataclasses import replace
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
 from agent_core import diagnostics
+from agent_core.agent.execution import current_execution, wait_active
 from agent_core.agent.loop import run_chat
 from agent_core.agent.session import Session
 from agent_core.native import truncate_to_budget
@@ -477,7 +480,7 @@ class SubagentService:
     async def _run_task(self, task: SubagentTask) -> SubagentReport:
         started = time.monotonic()
         try:
-            report = await asyncio.wait_for(self._execute(task), timeout=task.timeout_sec)
+            report = await wait_active(self._execute(task), timeout=task.timeout_sec)
         except asyncio.TimeoutError:
             LOGGER.warning("subagent %s timed out after %.0fs", task.id, task.timeout_sec)
             diagnostics.emit("dispatch_timeout", task=task.id, role=task.role,
@@ -520,10 +523,13 @@ class SubagentService:
             return None
 
         member_token = _current_member.set(task.role)
+        execution_token = current_execution.set(replace(
+            current_execution.get(), agent_id=uuid.uuid4().hex, config=config))
         try:
             result = await run_chat(session, task.goal, config, provider, emit_token,
                                     registry=registry, base_prompt=task.system_prompt)
         finally:
+            current_execution.reset(execution_token)
             _current_member.reset(member_token)
         text = (result.content or "").strip()
         summary = truncate_to_budget(text, REPORT_TOKENS) if text else "（子代理没有输出）"
@@ -590,7 +596,7 @@ class SubagentService:
         if definition is not None:
             return definition.system_prompt()
         return ("你现在是一个独立的子代理，只负责完成被分配的目标；"
-                "完成后用简洁中文给出结论与依据。你不能修改文件。")
+                "完成后给出简洁的结论与依据，语言遵循本轮语言规则。你不能修改文件。")
 
     def _filtered_registry(self, allowed: List[str],
                            capability: str = CAPABILITY_READONLY) -> ToolRegistry:

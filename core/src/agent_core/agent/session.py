@@ -6,11 +6,13 @@ restored from disk the first time the Shell asks for it again (history list,
 IDE restart).
 """
 
+import copy
 import logging
 import time
 from typing import Any, Dict, List, Optional
 
-from agent_core.protocol import ContextSnapshot, Message, Role
+from agent_core.agent.change_summary import has_pending, normalize_summary
+from agent_core.protocol import ContextSnapshot, Message, Role, RpcError
 
 LOGGER = logging.getLogger(__name__)
 
@@ -60,6 +62,8 @@ class Session:
         # 团队黑板交付物与团队运行记录，随会话落盘（store v3）。
         self.artifacts: List[Dict[str, Any]] = []
         self.team_runs: List[Dict[str, Any]] = []
+        self.review_summary: Optional[Dict[str, Any]] = None
+        self.review_error = False
         # Title and updated_at are what the history list shows.
         self.title: str = ""
         self.updated_at: int = 0
@@ -139,6 +143,20 @@ class SessionManager:
             return
         self._index(session)
 
+    def set_review_summary(self, session_id: str, summary: Dict[str, Any]) -> None:
+        session = self.get_or_create(session_id)
+        previous = (session.review_summary, session.review_error, session.updated_at)
+        session.review_summary = normalize_summary(summary)
+        session.review_error = False
+        session.touch()
+        try:
+            if self._store is not None:
+                self._store.save(session)
+        except Exception as exc:
+            session.review_summary, session.review_error, session.updated_at = previous
+            raise RpcError("REVIEW_STORE_FAILED", "变更摘要保存失败，请重新同步；本地账本未受影响。") from exc
+        self._index(session)
+
     def _index(self, session: Session) -> None:
         if self._on_saved is None:
             return
@@ -193,11 +211,21 @@ class SessionManager:
             "updatedAt": session.updated_at,
             "messages": display_messages(session.messages),
             "todos": list(session.todos),
+            "reviewSummary": copy.deepcopy(session.review_summary),
+            "reviewSyncRequired": session.review_error,
         }
 
     def delete(self, session_id: str) -> int:
         """Drop the conversation from memory and disk; returns the bytes freed."""
-        session = self._sessions.pop(session_id, None)
+        session = self._sessions.get(session_id)
+        if session is None and self._store is not None:
+            session = self._store.load(session_id)
+        if session is not None:
+            if session.review_error:
+                raise RpcError("REVIEW_SYNC_REQUIRED", "变更摘要损坏，请先核对本地账本。")
+            if has_pending(session.review_summary):
+                raise RpcError("PENDING_CHANGES", "该会话仍有待处理变更，请先查看并处理。")
+        self._sessions.pop(session_id, None)
         if session is not None:
             # Release the transcript now instead of waiting for the tab/task to go away,
             # and tombstone it so an in-flight task cannot write it back afterwards.

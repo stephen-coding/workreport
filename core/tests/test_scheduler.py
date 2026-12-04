@@ -14,7 +14,8 @@ from agent_core.tools.registry import ToolRegistry  # noqa: E402
 
 
 def _tool_def(name: str, timeout: float = 5.0) -> ToolDef:
-    return ToolDef(name=name, description=name, permission=Permission.AUTO, timeout_sec=timeout)
+    return ToolDef(name=name, description=name, permission=Permission.AUTO,
+                       timeout_sec=timeout, effect="read_only")
 
 
 class TestScheduler(unittest.IsolatedAsyncioTestCase):
@@ -85,6 +86,99 @@ class TestScheduler(unittest.IsolatedAsyncioTestCase):
         await scheduler.run_parallel([ToolCall(id="c1", name="t")],
                                      on_start=on_start, on_end=on_end)
         self.assertEqual(events, [("start", "c1"), ("end", "c1", True)])
+
+    async def test_edits_are_ordered_barriers(self):
+        registry = ToolRegistry()
+        events = []
+        content = []
+
+        async def handler(call):
+            events.append("start:" + call.id)
+            await asyncio.sleep(0.02 if call.id == "a" else 0)
+            if call.name == "edit_file":
+                content.append(call.arguments["path"])
+            if call.name == "run_command":
+                self.assertEqual(content, ["a.py", "b.py", "c.py"])
+            events.append("end:" + call.id)
+            return ToolResult(tool_call_id=call.id, ok=True)
+
+        registry.register(_tool_def("read_file"), handler)
+        for name in ("edit_file", "run_command"):
+            registry.register(ToolDef(name=name, description=name), handler)
+        calls = [ToolCall(id="read", name="read_file")]
+        calls += [ToolCall(id=key, name="edit_file", arguments={"path": key + ".py"})
+                  for key in ("a", "b", "c")]
+        calls.append(ToolCall(id="verify", name="run_command"))
+        results = await ToolScheduler(registry).run_parallel(calls)
+        self.assertTrue(all(result.ok for result in results))
+        self.assertEqual(events, [item for call in calls
+                                  for item in ("start:" + call.id, "end:" + call.id)])
+
+    async def test_same_file_dependent_edits(self):
+        registry = ToolRegistry()
+        text = ["before"]
+
+        async def edit(call):
+            await asyncio.sleep(0.02 if call.arguments["old"] == "before" else 0)
+            ok = text[0] == call.arguments["old"]
+            if ok:
+                text[0] = call.arguments["new"]
+            return ToolResult(tool_call_id=call.id, ok=ok)
+
+        registry.register(ToolDef(name="edit_file", description="edit"), edit)
+        calls = [ToolCall(id="a", name="edit_file", arguments={"old": "before", "new": "middle"}),
+                 ToolCall(id="b", name="edit_file", arguments={"old": "middle", "new": "after"})]
+        results = await ToolScheduler(registry).run_parallel(calls)
+        self.assertTrue(all(result.ok for result in results))
+        self.assertEqual(text[0], "after")
+
+    async def test_duplicate_model_ids_do_not_overwrite_results(self):
+        registry = ToolRegistry()
+
+        async def read(call):
+            return ToolResult(tool_call_id=call.id, ok=True, content=call.arguments["path"])
+
+        registry.register(_tool_def("read_file"), read)
+        calls = [ToolCall(id="call_0", name="read_file", arguments={"path": path})
+                 for path in ("first", "second")]
+        results = await ToolScheduler(registry).run_parallel(calls)
+        self.assertEqual([result.content for result in results], ["first", "second"])
+
+    async def test_failed_write_defers_remaining_calls(self):
+        registry = ToolRegistry()
+        executed = []
+
+        async def write(call):
+            executed.append(call.id)
+            return ToolResult(tool_call_id=call.id, ok=False, error="disk full")
+
+        registry.register(ToolDef(name="edit_file", description="edit"), write)
+        calls = [ToolCall(id=str(index), name="edit_file") for index in range(3)]
+        results = await ToolScheduler(registry).run_parallel(calls)
+        self.assertEqual(executed, ["0"])
+        self.assertEqual(results[1].error_code, "SKIPPED_AFTER_FAILURE")
+        self.assertEqual(results[2].error_code, "SKIPPED_AFTER_FAILURE")
+
+    async def test_question_defers_stale_edits(self):
+        registry = ToolRegistry()
+        executed = []
+
+        async def handler(call):
+            executed.append(call.name)
+            return ToolResult(tool_call_id=call.id, ok=True)
+
+        for name in ("ask_user", "edit_file"):
+            registry.register(ToolDef(name=name, description=name), handler)
+        results = await ToolScheduler(registry).run_parallel([
+            ToolCall(id="edit", name="edit_file"), ToolCall(id="ask", name="ask_user")])
+        self.assertEqual(executed, ["ask_user"])
+        self.assertEqual(results[0].error_code, "DEFERRED_AFTER_ASK")
+        self.assertTrue(results[1].ok)
+
+    async def test_execution_ids_are_unique_and_not_serialized(self):
+        calls = [ToolCall(id="call_0", name="read_file") for _ in range(2)]
+        self.assertNotEqual(calls[0].invocation_id, calls[1].invocation_id)
+        self.assertNotIn("invocation_id", calls[0].model_dump())
 
 
 if __name__ == "__main__":

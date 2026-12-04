@@ -27,6 +27,8 @@ class TestCancel(unittest.TestCase):
         # Bypass __init__: _cancel only touches the task table.
         server = object.__new__(RpcServer)
         server._tasks = tasks
+        server._cancelling_tasks = set()
+        server.executions = mock.Mock()
         return server
 
     def test_empty_task_id_does_not_cancel_everything(self):
@@ -51,6 +53,18 @@ class TestCancel(unittest.TestCase):
         self._server({"a": first})._cancel("nope")
 
         first.cancel.assert_not_called()
+
+    def test_repeated_cancel_does_not_interrupt_cleanup(self):
+        task = _fake_task()
+        server = self._server({"a": task})
+        server._cancel("a")
+        server._cancel("a")
+        task.cancel.assert_called_once()
+
+    def test_cancel_is_forwarded_to_shell(self):
+        server = self._server({"a": _fake_task()})
+        server._cancel("a")
+        server.executions.cancel_task.assert_called_once_with("a")
 
     def test_missing_task_id_cancels_all_remaining_tasks(self):
         first, second = _fake_task(), _fake_task()

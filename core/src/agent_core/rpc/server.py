@@ -22,6 +22,8 @@ from agent_core.agent import team as team_tools
 from agent_core.agent import todos as todo_tools
 from agent_core.agent.commands import decide as decide_command
 from agent_core import diagnostics
+from agent_core.agent.execution import ExecutionContext, current_execution, waiting
+from agent_core.agent.change_summary import REVIEW_CAPABILITY, has_pending, number
 from agent_core.agent.loop import SYSTEM_PROMPT, run_chat
 from agent_core.agent.search import SessionSearch
 from agent_core.agent.session import Session, SessionManager, make_title
@@ -49,6 +51,8 @@ from agent_core.protocol import (
     make_notification,
     make_response,
 )
+from agent_core.rpc.tool_execution import LIFECYCLE_CAPABILITY, RemoteExecutions
+from agent_core.rpc.change_review import ChangeSummaries
 from agent_core.skills import SkillLoader, SkillService
 from agent_core.tools.registry import ToolRegistry
 from agent_core.tools.remote import SHELL_TOOLS, RemoteToolProxy
@@ -57,7 +61,7 @@ from agent_core.usage import UsageLog, default_log_dir
 LOGGER = logging.getLogger(__name__)
 
 HEARTBEAT_SECONDS = 3.0
-CONFIRM_TIMEOUT = 120.0
+CONFIRM_TIMEOUT = 1800.0
 # A question to the user has no short deadline: people walk away. chat/cancel still
 # interrupts the wait, and the Shell gets ask/withdraw so the card does not linger.
 # 提问不设短超时：人会离开。需要中断时走 chat/cancel，卡片会收到 ask/withdraw 收起。
@@ -106,11 +110,13 @@ class RpcServer:
         # would leave the turn waiting, so ask_user degrades to "no UI" instead.
         # Shell 在 ide/hello 里声明支持的能力；没声明就不发 ask/user，避免白等一轮。
         self._shell_capabilities: set = set()
+        self.change_summaries = ChangeSummaries(self.sessions, lambda: self._shell_capabilities)
         self._tasks: Dict[str, asyncio.Task] = {}
+        self._cancelling_tasks: set = set()
         # taskId -> sessionId, so deleting a conversation can stop its running task.
         # taskId → sessionId：删除历史会话时据此取消该会话在跑的任务。
         self._task_sessions: Dict[str, str] = {}
-        self._pending_tools: Dict[str, asyncio.Future] = {}
+        self.executions = RemoteExecutions(self._send_notification, lambda: self._shell_capabilities)
         self._lines: Optional[asyncio.Queue] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._out_lock = threading.Lock()
@@ -127,22 +133,25 @@ class RpcServer:
         self.skills.register_tools(self.tools)
         self.subagents = SubagentService(
             SubagentLoader(self.project_root), self.tools,
-            get_config=lambda: self.config,
-            get_provider=lambda: build_provider(self.config),
+            get_config=self._task_config,
+            get_provider=lambda: build_provider(self._task_config()),
             on_event=self._on_subagent_event,
         )
         self.subagents.register_tools(self.tools)
         self.teams = TeamService(
             TeamLoader(self.project_root), self.subagents,
-            get_config=lambda: self.config,
+            get_config=self._task_config,
             preapprove_fn=self._preapprove_via_shell,
             on_artifact=self._publish_artifact,
             on_event=self._on_subagent_event,
         )
         self.teams.register_tools(self.tools)
 
+    def _task_config(self) -> ChatConfig:
+        return current_execution.get().config or self.config
+
     def _register_shell_tools(self) -> None:
-        proxy = RemoteToolProxy(self._invoke_shell_tool)
+        proxy = RemoteToolProxy(self._invoke_shell_tool, manages_timeout=True)
         for tool_def in SHELL_TOOLS:
             self.tools.register(tool_def, proxy)
 
@@ -188,7 +197,7 @@ class RpcServer:
                              "memory", "skill", "mcp", "subagent", "inline",
                              "code-index", "session-store", "terminal",
                              "session-search", "memory-pending", "usage",
-                             "ask-user", "team"],
+                             "ask-user", "team", LIFECYCLE_CAPABILITY, REVIEW_CAPABILITY],
             "native": native_info(),
         })
         LOGGER.info("agent core %s started (project=%s)", CORE_VERSION, self.project_id)
@@ -218,10 +227,12 @@ class RpcServer:
             heartbeat.cancel()
             if self._index_task is not None:
                 self._index_task.cancel()
-            for task in list(self._tasks.values()):
-                task.cancel()
+            tasks = list(self._tasks.values()) + list(self._background)
+            self._cancel(None)
             for task in list(self._background):
                 task.cancel()
+            await asyncio.gather(heartbeat, *(tasks + ([self._index_task] if self._index_task else [])),
+                                 return_exceptions=True)
             await self.mcp.shutdown()
             LOGGER.info("agent core stopped")
 
@@ -276,8 +287,12 @@ class RpcServer:
             return await self._chat_start(params)
         if method == "ping":
             return {"pong": True}
+        if method in ("changes/update", "changes/snapshot"):
+            return self.change_summaries.receive(method, params)
         if method == "tool/result":
             return self._tool_result(params)
+        if method == "tool/progress":
+            return self.executions.progress(params)
         if method == "agent/confirmResult":
             return self._confirm_result(params)
         if method == "ask/userAnswer":
@@ -290,11 +305,22 @@ class RpcServer:
             return self.sessions.detail(str(params.get("sessionId") or ""))
         if method == "session/delete":
             session_id = str(params.get("sessionId") or "")
+            if REVIEW_CAPABILITY in self._shell_capabilities:
+                self.change_summaries.require_ready(session_id)
+                if any(owner == session_id and tid in self._tasks and not self._tasks[tid].done()
+                       for tid, owner in self._task_sessions.items()) or self.executions.unresolved(session_id):
+                    raise RpcError(ErrorCode.SESSION_BUSY, "请先停止任务并完成工具结果核对。")
+            stored = self.sessions.get_or_create(session_id)
+            if stored.review_error:
+                raise RpcError("REVIEW_SYNC_REQUIRED", "请先核对本地变更账本。")
+            if has_pending(stored.review_summary):
+                raise RpcError("PENDING_CHANGES", "该会话仍有待处理变更，请先查看并处理。")
             # Stop the task first: its finally-block would otherwise compete with the
             # unlink and could leave the file behind on a slow disk.
             # 先停任务再删文件：任务收尾的那一刻可能把文件又写回来。
             self._cancel_session_tasks(session_id)
             freed = self.sessions.delete(session_id)
+            self.change_summaries.forget(session_id)
             return {"deleted": freed > 0, "freedBytes": freed}
         if method == "session/search":
             limit = int(params.get("limit") or 20)
@@ -381,29 +407,11 @@ class RpcServer:
         return self.search.index_many(self.store.iter_documents(), progress)
 
     def _tool_result(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        tool_call_id = params.get("toolCallId") or ""
-        result = ToolResult(
-            tool_call_id=tool_call_id,
-            ok=bool(params.get("ok")),
-            content=params.get("result"),
-            error=params.get("error"),
-        )
-        future = self._pending_tools.pop(tool_call_id, None)
-        if future is None:
-            # Late, duplicated or a wrong id: the Core already timed the call out, so the
-            # result is dropped and the user sees a timeout with no explanation.
-            # 迟到/重复/错 id：Core 已经判超时，结果被丢弃，界面只看到超时。
-            LOGGER.warning("tool/result dropped: unknown call id %r (ok=%s)",
-                           tool_call_id, result.ok)
-            diagnostics.emit("remote_orphan", call=tool_call_id, ok=result.ok,
-                             error=diagnostics.brief(result.error))
-        elif future.done():
-            LOGGER.warning("tool/result arrived after call %r was already settled", tool_call_id)
-            diagnostics.emit("remote_orphan", call=tool_call_id, ok=result.ok, late=True)
-        else:
-            LOGGER.debug("tool/result %s ok=%s", tool_call_id, result.ok)
-            future.set_result(result)
-        return {"received": True}
+        received = self.executions.result(params)
+        if not received["received"]:
+            diagnostics.emit("remote_orphan", call=params.get("invocationId") or params.get("toolCallId"),
+                             ok=params.get("ok"), error=diagnostics.brief(params.get("error")))
+        return received
 
     def _confirm_result(self, params: Dict[str, Any]) -> Dict[str, Any]:
         confirm_id = params.get("confirmId") or ""
@@ -458,7 +466,23 @@ class RpcServer:
             self._send(make_error(req_id, ErrorCode.INTERNAL_ERROR, _error_text(exc)))
 
     async def _handle_notification(self, method: str, params: Dict[str, Any]) -> None:
-        if method == "settings/update":
+        if method == "tool/result":
+            self._tool_result(params)
+        elif method == "tool/progress":
+            self.executions.progress(params)
+        elif method in ("changes/update", "changes/snapshot"):
+            try:
+                self.change_summaries.receive(method, params)
+            except RpcError as exc:
+                self._send_notification("changes/error", {
+                    "sessionId": params.get("sessionId") if isinstance(params, dict) else None,
+                    "error": {"code": exc.code, "message": str(exc)},
+                })
+        elif method == "agent/confirmResult":
+            self._confirm_result(params)
+        elif method == "ask/userAnswer":
+            self._ask_result(params)
+        elif method == "settings/update":
             self._apply_settings(params)
         elif method == "chat/cancel":
             cancel_id = params.get("taskId")
@@ -474,6 +498,7 @@ class RpcServer:
             # The Shell tells us which optional notifications it can render; ask/user is
             # only sent to a Shell that understands it.
             # Shell 声明能渲染哪些可选通知；ask/user 只发给认识它的 Shell。
+            self.change_summaries.reset()
             capabilities = params.get("capabilities")
             if isinstance(capabilities, list):
                 self._shell_capabilities = {str(item) for item in capabilities}
@@ -517,12 +542,23 @@ class RpcServer:
             LOGGER.exception("MCP refresh failed")
 
     async def _chat_start(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        session_id = params.get("sessionId") or "default"
+        session_id = str(params.get("sessionId") or "default")
+        if any(owner == session_id and tid in self._tasks and not self._tasks[tid].done()
+               for tid, owner in self._task_sessions.items()):
+            raise RpcError(ErrorCode.SESSION_BUSY, "该会话仍有任务正在执行或收尾。")
+        if self.executions.unresolved(session_id):
+            raise RpcError("TOOL_RESULT_UNKNOWN", "该会话存在状态待核对的工具操作，请先核对结果。")
         user_input = (params.get("message") or "").strip()
         if not user_input:
             raise RpcError(ErrorCode.PROTOCOL_ERROR, "empty message")
 
         session = self.sessions.get_or_create(session_id)
+        if REVIEW_CAPABILITY in self._shell_capabilities:
+            if not number(params.get("reviewRevision")):
+                raise RpcError("REVIEW_SYNC_REQUIRED", "缺少启动时的变更摘要版本。")
+            self.change_summaries.require_ready(session_id, params["reviewRevision"])
+        elif session.review_error:
+            raise RpcError("REVIEW_SYNC_REQUIRED", "变更摘要损坏，请使用支持审阅的客户端重新核对。")
         # The first message names the conversation in the history list.
         # 第一条消息决定会话在历史列表里的标题。
         if not session.title:
@@ -539,13 +575,15 @@ class RpcServer:
 
         task_id = uuid.uuid4().hex[:12]
         skill_name = (params.get("skill") or "").strip()
-        task = asyncio.create_task(self._run_task(task_id, session, user_input, skill_name))
+        config = self.config.model_copy(deep=True)
+        task = asyncio.create_task(self._run_task(task_id, session, user_input, skill_name, config))
         self._tasks[task_id] = task
         self._task_sessions[task_id] = session_id
         task.add_done_callback(lambda _t, tid=task_id: self._forget_task(tid))
         return {"taskId": task_id}
 
     def _forget_task(self, task_id: str) -> None:
+        self._cancelling_tasks.discard(task_id)
         self._tasks.pop(task_id, None)
         self._task_sessions.pop(task_id, None)
 
@@ -563,7 +601,7 @@ class RpcServer:
                 # 删除历史会话会连带停掉在跑的任务：记下这对 id，避免和「停止」按钮混淆。
                 LOGGER.info("cancelling task %s (session %s deleted)", task_id, session_id)
                 diagnostics.emit("cancel_request", task=task_id, reason="session-delete")
-                task.cancel()
+                self._cancel(task_id)
 
     def _bind_project_root(self, project_root: Optional[str]) -> None:
         """Rebind memory to the IDE project once the shell reports it."""
@@ -581,8 +619,11 @@ class RpcServer:
         self.teams.loader.set_project_root(project_root)
 
     async def _run_task(self, task_id: str, session: Session, user_input: str,
-                        skill_name: str = "") -> None:
-        provider = build_provider(self.config)
+                        skill_name: str = "", config: Optional[ChatConfig] = None) -> None:
+        config = config or self.config.model_copy(deep=True)
+        execution_token = current_execution.set(ExecutionContext(
+            session_id=session.session_id, task_id=task_id, agent_id=uuid.uuid4().hex,
+            config=config, user_input=user_input, review_summary=session.review_summary))
         task_token = _current_task.set(task_id)
         # todo_write writes into the session of the running chat.
         # todo_write 写入当前会话的清单，任务结束随会话落盘。
@@ -612,8 +653,8 @@ class RpcServer:
         trace = diagnostics.start(task_id, session.session_id)
         trace_token = diagnostics.bind(trace)
         if trace is not None:
-            trace.event("task_start", model=self.config.model,
-                        provider=self.config.provider,
+            trace.event("task_start", model=config.model,
+                        provider=config.provider,
                         team=(team.name if team is not None else None),
                         skill=(skill_name or None), tools=len(self.tools.names()),
                         message=diagnostics.brief(user_input, 300))
@@ -633,6 +674,8 @@ class RpcServer:
             self._send_notification("chat/toolStart", {
                 "taskId": task_id,
                 "toolCallId": call.id,
+                "invocationId": call.invocation_id,
+                "agentId": current_execution.get().agent_id,
                 "toolName": call.name,
                 "args": call.arguments,
             })
@@ -642,6 +685,10 @@ class RpcServer:
             self._send_notification("chat/toolEnd", {
                 "taskId": task_id,
                 "toolCallId": call.id,
+                "invocationId": call.invocation_id,
+                "toolName": call.name,
+                "state": result.state,
+                "errorCode": result.error_code,
                 "ok": result.ok,
                 "summary": summary[:300],
             })
@@ -652,6 +699,7 @@ class RpcServer:
             self._send_notification("chat/notice", {"taskId": task_id, "text": text})
 
         try:
+            provider = build_provider(config)
             team_prompt = self.teams.active_prompt_text() if team is not None else None
             # The playbook is appended to the default prompt, not replacing it: the
             # team still needs the tool-use and reporting rules of the base agent.
@@ -659,7 +707,7 @@ class RpcServer:
             base_prompt = (SYSTEM_PROMPT + "\n\n" + team_prompt) if team_prompt else None
             catalog = None if team_prompt else self.subagents.catalog_text()
             result = await run_chat(
-                session, user_input, self.config, provider, emit_token,
+                session, user_input, config, provider, emit_token,
                 registry=self.tools, on_tool_start=on_tool_start, on_tool_end=on_tool_end,
                 on_notice=on_notice,
                 on_reasoning=emit_reasoning,
@@ -716,8 +764,11 @@ class RpcServer:
                              team=(team.name if team is not None else None))
             diagnostics.reset(trace_token)
             self.sessions.save(session)
-            self._record_usage(task_id, usage_total, started, tool_calls,
-                               ok and not session.deleted)
+            try:
+                self._record_usage(task_id, usage_total, started, tool_calls,
+                                   ok and not session.deleted)
+            finally:
+                current_execution.reset(execution_token)
 
     def _spawn(self, coroutine) -> None:
         """Keep a strong reference: a bare create_task may be collected."""
@@ -730,7 +781,7 @@ class RpcServer:
         """One line per task in ~/.agent/logs/usage.jsonl (never leaves the machine)."""
         self.usage.record(
             task_id=task_id,
-            model=self.config.model,
+            model=self._task_config().model,
             usage_in=int(usage.get("in") or 0),
             usage_out=int(usage.get("out") or 0),
             tool_calls=tool_calls,
@@ -800,7 +851,7 @@ class RpcServer:
         if trace is not None:
             if kind == "start":
                 trace.count("subagents")
-        diagnostics.emit("subagent", kind=kind, id=task.id, role=role,
+        diagnostics.emit("subagent", eventKind=kind, id=task.id, role=role,
                          capability=capability or None,
                          ms=(getattr(report, "duration_ms", 0) if report is not None else None),
                          ok=(report.ok if report is not None else None),
@@ -814,7 +865,7 @@ class RpcServer:
         # 终端命令的判定留在 Core：策略随调用一起下发，两端 Shell 行为一致。
         if call.name == "run_command":
             command = str(call.arguments.get("command") or "")
-            decision = decide_command(command, self.config.command_allowlist)
+            decision = decide_command(command, self._task_config().command_allowlist)
             if decision == "deny":
                 LOGGER.info("refused dangerous command: %s", command[:200])
                 return ToolResult(
@@ -834,10 +885,9 @@ class RpcServer:
             if self.teams.should_auto_write(_current_task.get(), path):
                 permission = Permission.AUTO.value
 
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future = loop.create_future()
-        self._pending_tools[call.id] = future
-        started = time.monotonic()
+        if tool_def is None:
+            return ToolResult(tool_call_id=call.id, ok=False, error="未知远程工具",
+                              error_code=ErrorCode.TOOL_NOT_FOUND)
         payload = {
             "taskId": _current_task.get(),
             "toolCallId": call.id,
@@ -852,30 +902,10 @@ class RpcServer:
             team = self.teams.active_team()
             found = team.member(member) if team is not None else None
             payload["member"] = found.display_name() if found is not None else member
-        self._send_notification("tool/invoke", payload)
         diagnostics.emit("remote_invoke", tool=call.name, call=call.id,
-                         permission=permission, member=member or None,
-                         args=diagnostics.brief(call.arguments),
-                         pending=len(self._pending_tools))
-        try:
-            return await future
-        finally:
-            self._pending_tools.pop(call.id, None)
-            # A cancelled future means the scheduler hit the tool timeout (or the task was
-            # cancelled) while the Shell never answered: the usual cause of "the tool never
-            # runs" is a dialog nobody saw, a dead connection or a busy IDE.
-            # future 被取消 = 到超时也没等到 Shell 回答：常见于无人查看的确认卡、连接已断或 IDE 正忙。
-            if not future.done() or future.cancelled():
-                waited = time.monotonic() - started
-                LOGGER.warning(
-                    "tool/invoke %s (%s) got no reply in %.1fs (cancelled=%s, pending=%d); "
-                    "check the IDE dialog, the core connection and the shell capabilities %s",
-                    call.id, call.name, waited, future.cancelled(), len(self._pending_tools),
-                    sorted(self._shell_capabilities))
-                diagnostics.emit("remote_timeout", tool=call.name, call=call.id,
-                                 waitedSec=round(waited, 1), cancelled=future.cancelled(),
-                                 pending=len(self._pending_tools),
-                                 shellCapabilities=sorted(self._shell_capabilities))
+                         invocation=call.invocation_id, permission=permission, member=member or None,
+                         args=diagnostics.brief(call.arguments), pending=len(self.executions.pending))
+        return await self.executions.invoke(call, tool_def, payload)
 
     # Ask the shell to confirm a sensitive local action (e.g. an MCP tool call).
     # 请求 Shell 确认敏感操作（例如 MCP 工具调用），超时视为拒绝。
@@ -893,18 +923,21 @@ class RpcServer:
             "args": arguments,
         })
         try:
-            return bool(await asyncio.wait_for(future, timeout=CONFIRM_TIMEOUT))
+            with waiting():
+                return bool(await asyncio.wait_for(future, timeout=CONFIRM_TIMEOUT))
         except asyncio.TimeoutError:
             # Nobody answered the card: the tool call fails for a reason the user cannot
             # see in the transcript, so put it in the log instead of failing silently.
             # 确认卡无人应答：工具会因为看不到的原因失败，这里把它写进日志。
             LOGGER.warning("MCP confirm timed out after %.0fs: %s.%s",
                            CONFIRM_TIMEOUT, server, tool)
-            diagnostics.emit("confirm_timeout", kind="mcp", server=server, tool=tool,
+            diagnostics.emit("confirm_timeout", confirmKind="mcp", server=server, tool=tool,
                              timeoutSec=CONFIRM_TIMEOUT)
             return False
         finally:
             self._pending_confirms.pop(confirm_id, None)
+            self._send_notification("agent/confirmWithdraw", {
+                "confirmId": confirm_id, "taskId": _current_task.get()})
 
     # One pre-review checkpoint for an implementation phase (decision D-A).
     # The answer reuses agent/confirmResult; a Shell that cannot render it
@@ -932,14 +965,17 @@ class RpcServer:
             "files": list(payload.get("files") or []),
         })
         try:
-            return bool(await asyncio.wait_for(future, timeout=CONFIRM_TIMEOUT))
+            with waiting():
+                return bool(await asyncio.wait_for(future, timeout=CONFIRM_TIMEOUT))
         except asyncio.TimeoutError:
             LOGGER.warning("preapprove card timed out after %.0fs", CONFIRM_TIMEOUT)
-            diagnostics.emit("confirm_timeout", kind="preapprove",
+            diagnostics.emit("confirm_timeout", confirmKind="preapprove",
                              timeoutSec=CONFIRM_TIMEOUT)
             return False
         finally:
             self._pending_confirms.pop(preapprove_id, None)
+            self._send_notification("agent/confirmWithdraw", {
+                "confirmId": preapprove_id, "taskId": _current_task.get()})
 
     # Ask the user a question and wait for the answer (the ``ask_user`` tool).
     # Returns None when no Shell can render the card, so the model continues with
@@ -960,7 +996,8 @@ class RpcServer:
         })
         answered = False
         try:
-            reply = await asyncio.wait_for(future, timeout=ASK_TIMEOUT)
+            with waiting():
+                reply = await asyncio.wait_for(future, timeout=ASK_TIMEOUT)
             answered = True
             return reply
         except asyncio.TimeoutError:
@@ -988,9 +1025,15 @@ class RpcServer:
                                task_id, list(self._tasks))
             else:
                 LOGGER.info("cancelling task %s", task_id)
-                task.cancel()
+                self.executions.cancel_task(str(task_id))
+                if task_id not in self._cancelling_tasks:
+                    self._cancelling_tasks.add(task_id)
+                    task.cancel()
             return
         LOGGER.warning("chat/cancel without a taskId: cancelling %d task(s)",
                        len(self._tasks))
-        for task in list(self._tasks.values()):
-            task.cancel()
+        for task_id, task in list(self._tasks.items()):
+            self.executions.cancel_task(task_id)
+            if task_id not in self._cancelling_tasks:
+                self._cancelling_tasks.add(task_id)
+                task.cancel()
