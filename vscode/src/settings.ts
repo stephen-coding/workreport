@@ -20,6 +20,30 @@ function detectProvider(configured: string, baseUrl: string): string {
   return provider === "openai_compat" ? "openai_compat" : "ollama";
 }
 
+// Edit review mode: after_apply records the write and offers Diff/Keep/Undo, before_apply keeps
+// the per-write preview. Deletes always ask in both modes.
+// 编辑审阅模式：after_apply 先落盘并记账（Diff/保留/撤销）；before_apply 保留逐次预览。
+// 两种模式下删除文件都单独确认。
+export const AFTER_APPLY = "after_apply";
+export const BEFORE_APPLY = "before_apply";
+
+export function editReviewMode(): string {
+  const configured = vscode.workspace.getConfiguration("agentCoder")
+    .get<string>("editReviewMode", AFTER_APPLY);
+  return configured === BEFORE_APPLY ? BEFORE_APPLY : AFTER_APPLY;
+}
+
+// Answer language, same three values as IntelliJ: auto follows the user's wording and the VS Code
+// UI locale, zh-CN / en pin it. Code, commands and raw errors are never translated.
+// 回答语言与 IntelliJ 同一组取值：auto 跟随用户措辞与 VS Code 界面语言；代码、命令与错误原文不翻译。
+export const RESPONSE_LANGUAGES = ["auto", "zh-CN", "en"] as const;
+
+export function responseLanguage(): string {
+  const configured = vscode.workspace.getConfiguration("agentCoder")
+    .get<string>("responseLanguage", "auto");
+  return (RESPONSE_LANGUAGES as readonly string[]).includes(configured) ? configured : "auto";
+}
+
 // The key lives outside the settings (SecretStorage / env, see secrets.ts), so it
 // is passed in rather than read here.
 // Key 不在设置里读（见 secrets.ts），由调用方传入。
@@ -43,6 +67,14 @@ export function collectSettings(apiKey: string): Record<string, unknown> {
     // Team switch: empty string means "no team", the 3.3.0 default.
     // 团队开关：空串表示不启用，即 3.3.0 的默认值。
     active_team: config.get<string>("activeTeam", "") ?? "",
+    // Both shells push the same knob so the Core mirrors it in every tool/invoke.
+    // 两端下发同一个字段，Core 在每次 tool/invoke 里回传。
+    edit_review_mode: editReviewMode(),
+    // Answer language + shell locale: the Core turns them into one prompt paragraph shared by the
+    // main agent, every subagent and every team member.
+    // 回答语言与界面语言：Core 据此生成一条提示词段落，主代理/子代理/团队成员共享。
+    response_language: responseLanguage(),
+    ui_locale: vscode.env?.language || "zh-CN",
   };
 
   if (apiKey) {
@@ -65,6 +97,8 @@ export function collectSettings(apiKey: string): Record<string, unknown> {
   return settings;
 }
 
+// Deprecated: the old "auto run" flag only lives on for old settings files.
+// 已弃用：旧的「自动执行」开关只用于兼容旧配置。
 export function autoAcceptEdits(): boolean {
   return vscode.workspace.getConfiguration("agentCoder").get<boolean>("autoAcceptEdits", false);
 }

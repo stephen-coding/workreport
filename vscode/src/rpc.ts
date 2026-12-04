@@ -33,6 +33,8 @@ export class RpcConnection extends EventEmitter {
   private buffer = "";
   private nextId = 0;
   private disposed = false;
+  private closeReason?: Error;
+  private hello?: Record<string, unknown>;
 
   constructor(options: SpawnOptions) {
     super();
@@ -61,18 +63,16 @@ export class RpcConnection extends EventEmitter {
     this.process.stdout.on("data", (chunk: string) => this.onData(chunk));
     this.process.stderr.setEncoding("utf-8");
     this.process.stderr.on("data", (chunk: string) => this.emit("stderr", chunk));
-    this.process.on("exit", (code) => {
-      for (const [, pending] of this.pending) {
-        pending.reject(new Error(`agent core exited (${code})`));
-      }
-      this.pending.clear();
-      if (!this.disposed) {
-        this.emit("exit", code);
-      }
-    });
+    this.process.on("error", (error) => this.close(error));
+    this.process.stdin.on("error", (error) => this.close(error));
+    this.process.stdout.on("error", (error) => this.close(error));
+    this.process.stderr.on("error", (error) => this.close(error));
+    this.process.stdout.on("end", () => this.close(new Error("Agent Core 输出流已关闭")));
+    this.process.on("exit", (code) => this.close(new Error(`Agent Core 已退出（${code}）`), code));
   }
 
   private onData(chunk: string): void {
+    if (this.closeReason) { return; }
     this.buffer += chunk;
     let index = this.buffer.indexOf("\n");
     while (index >= 0) {
@@ -93,7 +93,9 @@ export class RpcConnection extends EventEmitter {
       this.emit("stderr", `drop invalid frame: ${line.slice(0, 200)}`);
       return;
     }
+    if (!message || typeof message !== "object" || Array.isArray(message) || this.closeReason) { return; }
     if (message.method) {
+      if (message.method === "core/hello") { this.hello = message.params ?? {}; }
       this.emit("notification", message);
       return;
     }
@@ -112,37 +114,76 @@ export class RpcConnection extends EventEmitter {
     }
   }
 
-  request(method: string, params: Record<string, unknown>): Promise<RpcMessage> {
+  coreHello(timeoutMs = 10000): Promise<Record<string, unknown>> {
+    if (this.closeReason) { return Promise.reject(this.closeReason); }
+    if (this.hello) { return Promise.resolve(this.hello); }
+    return new Promise((resolve, reject) => {
+      const cleanup = (): void => { clearTimeout(timer); this.off("notification", onMessage); this.off("closed", onExit); };
+      const onMessage = (message: RpcMessage): void => {
+        if (message.method === "core/hello") { cleanup(); resolve(this.hello ?? {}); }
+      };
+      const onExit = (): void => { cleanup(); reject(this.closeReason ?? new Error("Core 连接已关闭")); };
+      const timer = setTimeout(() => { cleanup(); reject(new Error("等待 Core 握手超时")); }, timeoutMs);
+      this.on("notification", onMessage); this.on("closed", onExit);
+    });
+  }
+
+  request(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<RpcMessage> {
+    if (this.closeReason) { return Promise.reject(this.closeReason); }
     const id = `req-${++this.nextId}`;
-    const payload = { id, method, params };
     return new Promise<RpcMessage>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.write(payload);
+      const line = `${JSON.stringify({ id, method, params })}\n`;
+      const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
+        this.pending.delete(id); reject(new Error(`RPC 确认超时：${method}`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: message => { if (timer) { clearTimeout(timer); } resolve(message); },
+        reject: error => { if (timer) { clearTimeout(timer); } reject(error); },
+      });
+      this.write(line);
     });
   }
 
   notify(method: string, params: Record<string, unknown>): void {
-    this.write({ method, params });
+    if (!this.closeReason) { this.write(`${JSON.stringify({ method, params })}\n`); }
   }
 
-  private write(payload: unknown): void {
-    if (this.disposed || this.process.stdin.destroyed) {
+  private write(line: string): void {
+    if (this.closeReason) { return; }
+    if (this.process.stdin.destroyed || this.process.stdin.writableEnded) {
+      this.close(new Error("Agent Core 输入流已关闭"));
       return;
     }
-    this.process.stdin.write(`${JSON.stringify(payload)}\n`);
+    try {
+      this.process.stdin.write(line, (error) => { if (error) { this.close(error); } });
+    } catch (error) {
+      this.close(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  private close(reason: Error, code: number | null = null): void {
+    if (this.closeReason) { return; }
+    this.closeReason = reason;
+    this.buffer = "";
+    for (const pending of this.pending.values()) { pending.reject(reason); }
+    this.pending.clear();
+    // 失败与退出使用同一收尾事件，宿主据此取消该连接的工具。
+    try {
+      this.emit("closed", reason);
+      if (!this.disposed) { this.emit("exit", code, reason); }
+    } finally {
+      this.process.stdin.destroy();
+      this.process.kill();
+    }
   }
 
   isAlive(): boolean {
-    return !this.disposed && this.process.exitCode === null;
+    return !this.closeReason && !this.disposed && this.process.exitCode === null && !this.process.killed;
   }
 
   dispose(): void {
+    if (this.disposed) { return; }
     this.disposed = true;
-    try {
-      this.process.stdin.end();
-    } catch {
-      // best effort
-    }
-    this.process.kill();
+    this.close(new Error("Agent Core 连接已释放"));
   }
 }

@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "rootIdentity": "fixture-root",
+  "snapshots": [
+    { "name": "missing", "hex": null, "charset": null, "bom": "", "sha256": null },
+    { "name": "empty", "hex": "", "charset": "UTF-8", "bom": "", "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
+    { "name": "ascii", "hex": "616263", "charset": "UTF-8", "bom": "", "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" },
+    { "name": "utf8-bom-crlf", "hex": "efbbbfe4b8ade696870d0a", "charset": "UTF-8", "bom": "efbbbf" },
+    { "name": "utf16le", "hex": "fffe2d4e87650d000a00", "charset": "UTF-16LE", "bom": "fffe" },
+    { "name": "utf16be", "hex": "feff4e2d6587000d000a", "charset": "UTF-16BE", "bom": "feff" },
+    { "name": "gbk", "hex": "d6d0cec40d0a", "charset": "GBK", "bom": "" }
+  ],
+  "reviewContracts": [
+    { "name": "completed-success", "valid": true },
+    { "name": "old-manifest-without-review-actions", "omitActions": true, "valid": true },
+    { "name": "interrupted-after-applied", "action": { "completedAt": null }, "item": { "state": "waiting" }, "valid": true },
+    { "name": "wrong-session", "action": { "sessionId": "other" }, "valid": false },
+    { "name": "forged-target", "item": { "changeId": "missing" }, "valid": false },
+    { "name": "completed-waiting", "item": { "state": "waiting" }, "valid": false },
+    { "name": "success-without-operation", "item": { "invocationId": "missing" }, "valid": false },
+    { "name": "wrong-fingerprint", "action": { "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, "valid": false },
+    { "name": "wrong-operation-action", "action": { "action": "undo" }, "valid": false },
+    { "name": "future-target-revision", "item": { "revision": 9007199254740991 }, "valid": false },
+    { "name": "duplicate-target", "duplicateTarget": true, "valid": false },
+    { "name": "duplicate-action", "duplicateAction": true, "valid": false },
+    { "name": "shared-invocation-across-actions", "shareInvocation": true, "valid": false },
+    { "name": "success-with-error", "item": { "errorCode": "FILE_IO_ERROR" }, "valid": false }
+  ],
+  "summaryCases": [
+    { "name": "prepared", "status": "prepared", "revision": 1, "closed": false },
+    { "name": "applied", "status": "pending", "revision": 2, "closed": false },
+    { "name": "aborted", "status": "net_zero", "revision": 2, "closed": true },
+    { "name": "conflict", "status": "recovery_conflict", "revision": 2, "closed": false },
+    { "name": "keep", "status": "kept", "revision": 4, "closed": true },
+    { "name": "undo", "status": "undone", "revision": 4, "closed": true },
+    { "name": "keep_current", "status": "kept", "revision": 3, "closed": true }
+  ],
+  "summaryPageSizes": [0, 1, 99, 100, 101, 205],
+  "recoveries": [
+    { "name": "create-empty-applied", "before": null, "after": "", "current": "", "status": "applied" },
+    { "name": "create-empty-aborted", "before": null, "after": "", "current": null, "status": "aborted" },
+    { "name": "modify-applied", "before": "61", "after": "62", "current": "62", "status": "applied" },
+    { "name": "modify-aborted", "before": "61", "after": "62", "current": "61", "status": "aborted" },
+    { "name": "manual-change-conflict", "before": "61", "after": "62", "current": "63", "status": "recovery_conflict" },
+    { "name": "delete-applied", "before": "61", "after": null, "current": null, "status": "applied" },
+    { "name": "delete-aborted", "before": "61", "after": null, "current": "61", "status": "aborted" },
+    { "name": "delete-recreated-conflict", "before": "61", "after": null, "current": "62", "status": "recovery_conflict" },
+    { "name": "no-op", "before": "61", "after": "61", "current": "61", "status": "applied" }
+  ]
+}

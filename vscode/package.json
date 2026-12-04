@@ -63,7 +63,10 @@
         },
         "agentCoder.provider": {
           "type": "string",
-          "enum": ["ollama", "openai_compat"],
+          "enum": [
+            "ollama",
+            "openai_compat"
+          ],
           "default": "ollama",
           "description": "LLM 提供商"
         },
@@ -120,7 +123,36 @@
         "agentCoder.autoAcceptEdits": {
           "type": "boolean",
           "default": false,
-          "description": "自动接受文件修改（跳过 diff 确认）"
+          "deprecationMessage": "已弃用：请改用 agentCoder.editReviewMode。",
+          "description": "已弃用：旧版的「自动执行」开关，仅用于兼容旧配置；请改用 editReviewMode。"
+        },
+        "agentCoder.editReviewMode": {
+          "type": "string",
+          "enum": [
+            "after_apply",
+            "before_apply"
+          ],
+          "enumDescriptions": [
+            "写入后审阅（默认）：先落盘并记账，可在「待处理变更」里 Diff、保留或撤销",
+            "写入前预览：每次写入先弹 diff 确认，不进入账本"
+          ],
+          "default": "after_apply",
+          "description": "编辑审阅模式；两种模式下删除文件都单独确认"
+        },
+        "agentCoder.responseLanguage": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "zh-CN",
+            "en"
+          ],
+          "enumDescriptions": [
+            "自动（默认）：使用与最新提问相同的自然语言，无法判断时跟随 VS Code 界面语言",
+            "简体中文",
+            "English"
+          ],
+          "default": "auto",
+          "description": "回答语言；用户明确提出的语言要求始终优先，代码、命令、路径、JSON 键名与错误原文不翻译"
         },
         "agentCoder.activeTeam": {
           "type": "string",
@@ -153,8 +185,10 @@
   },
   "scripts": {
     "compile": "tsc -p ./",
+    "test": "npm run compile && node --test tests",
     "watch": "tsc -watch -p ./",
     "smoke": "node scripts/smoke-rpc.js",
+    "smoke:lifecycle": "node scripts/smoke-lifecycle.js",
     "check:settings": "node scripts/check-settings.js",
     "vscode:prepublish": "npm run compile"
   },
@@ -162,5 +196,8 @@
     "@types/node": "^18.19.0",
     "@types/vscode": "^1.85.0",
     "typescript": "^5.3.0"
+  },
+  "dependencies": {
+    "iconv-lite": "0.6.3"
   }
 }

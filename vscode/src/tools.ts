@@ -3,11 +3,22 @@
 
 import { execFile, spawn } from "child_process";
 import { promises as fs } from "fs";
-import { basename, dirname, isAbsolute, relative, resolve, sep } from "path";
+import { basename, isAbsolute, relative, resolve, sep } from "path";
 import { promisify } from "util";
 import * as vscode from "vscode";
 import { RpcConnection } from "./rpc";
 import { confirmAction, confirmEdit } from "./diff";
+import { t } from "./strings";
+import { ToolContext, ToolExecutions, ToolFailure, ToolRequest } from "./toolExecution";
+import { ChangeExecutor } from "./changes/executor";
+import { SafeFiles } from "./changes/files";
+import { ChangeJournal, EditRequest, FileVersion } from "./changes/journal";
+import { ChangeStore } from "./changes/store";
+import { ChangeError, copy, EditOperation, unsettled } from "./changes/model";
+import { decodeText, encodeText } from "./changes/text";
+import { DocumentTicket, VscodeFiles } from "./changes/vscodeFiles";
+import { ChangeReview, reconcileInterrupted, ReviewRequest, ReviewResult } from "./changes/review";
+import { changeSummary, ReviewSummary } from "./changes/summary";
 
 const execFileAsync = promisify(execFile);
 const MAX_FILE_BYTES = 512 * 1024;
@@ -33,42 +44,137 @@ interface DiagnosticItem {
   source: string;
 }
 
-interface ToolRequest {
-  toolCallId?: string;
-  toolName?: string;
-  params?: Record<string, unknown>;
-  // Effective permission for this call, computed by the Core (auto/confirm/deny).
-  // Core 为本次调用计算出的生效权限；run_command 会按它决定是否弹窗。
-  permission?: string;
+export interface ChangeDiff {
+  path: string;
+  kind: string;
+  status: string;
+  before: string;
+  after: string;
+  current?: string;
 }
 
 export class ToolRunner {
-  private readonly snapshots = new Map<string, string>();
+  private readonly executions = new ToolExecutions();
+  private changes?: Promise<ChangeExecutor<DocumentTicket>>;
+  private syncReview?: (sessionId: string, connection: RpcConnection) => Promise<void>;
+  // 写后审阅（默认）在 Core 支持账本能力时跳过逐次预览；删除始终单独确认。
+  private afterApply = true;
+  private reviewSupported = false;
 
-  constructor(private readonly projectRoot: string) {}
+  setReviewSync(sync: (sessionId: string, connection: RpcConnection) => Promise<void>): void { this.syncReview = sync; }
+  hasPending(sessionId: string): boolean { return this.executions.hasPending(sessionId); }
+  setEditReview(afterApply: boolean, supported: boolean): void {
+    this.afterApply = afterApply;
+    this.reviewSupported = supported;
+  }
+  private skipPreview(toolName: string | undefined): boolean {
+    return this.afterApply && this.reviewSupported && (toolName === "write_file" || toolName === "edit_file");
+  }
+
+  constructor(private readonly projectRoot: string, private readonly dataDir: string) {}
+
+  private changeService(): Promise<ChangeExecutor<DocumentTicket>> {
+    if (!this.changes) {
+      this.changes = SafeFiles.open(this.projectRoot).then(files => {
+        const identity = process.platform === "win32" ? files.root.toLowerCase() : files.root;
+        return new ChangeExecutor(files, new ChangeJournal(new ChangeStore(this.dataDir, identity)), new VscodeFiles(files));
+      }).catch(error => { this.changes = undefined; throw error; });
+    }
+    return this.changes;
+  }
+
+  dispose(): void { this.executions.close(); }
+
+  reviewSummary(sessionId: string): Promise<ReviewSummary> {
+    return this.executions.enqueueLocal(async () => {
+      const service = await this.changeService();
+      await service.ready();
+      // 摘要读取同时是恢复入口：只核对中断审阅动作已记录的提交，未开始的目标不续写。
+      await reconcileInterrupted(service);
+      return changeSummary(await service.journal.store.load(), sessionId);
+    });
+  }
+
+  async reviewChanges(request: ReviewRequest, sessionBusy: (sessionId: string) => boolean,
+    confirmCurrent: (path: string) => Promise<boolean> = async () => false): Promise<ReviewResult> {
+    const frozen = copy(request);
+    const service = await this.changeService();
+    return new ChangeReview(service, work => this.executions.enqueueLocal(work), sessionId => {
+      if (this.executions.isClosed || sessionBusy(sessionId) || this.executions.hasPending(sessionId)) {
+        throw new ChangeError("SESSION_BUSY", "任务仍在执行或等待取消确认。");
+      }
+    }, confirmCurrent).apply(frozen);
+  }
+
+  // 只读两侧快照；冲突或未稳定时额外附上当前文件，便于 Diff 右侧显示真实内容。
+  changeDiff(sessionId: string, changeId: string): Promise<ChangeDiff> {
+    return this.executions.enqueueLocal(async () => {
+      const service = await this.changeService();
+      await service.ready();
+      const store = service.journal.store, manifest = await store.load();
+      const change = manifest.changes.find(item => item.id === changeId);
+      if (!change) { throw new ChangeError("INVALID_ARGUMENT", "找不到该变更记录。"); }
+      if (!manifest.changeSets.some(set => set.id === change.changeSetId && set.sessionId === sessionId)) {
+        throw new ChangeError("PERMISSION_DENIED", "该变更不属于当前会话。");
+      }
+      const side = async (state: EditOperation["before"]): Promise<string> => {
+        const bytes = await store.bytes(state);
+        if (bytes === null) { return ""; }
+        try { return decodeText(bytes).text; }
+        catch { return "（二进制或多字节编码内容，无法文本预览）"; }
+      };
+      const uncertain = change.status === "conflict"
+        || manifest.operations.some(op => op.changeId === change.id && unsettled(op));
+      let current: string | undefined;
+      if (uncertain) {
+        try {
+          const file = await service.capture(change.path);
+          if (file.version.bytes) { current = decodeText(file.version.bytes).text; }
+        } catch { /* 文件已不可读时仍能看两侧快照。 */ }
+      }
+      return { path: change.path, kind: change.kind, status: change.status,
+        before: await side(change.before), after: await side(change.after), current };
+    });
+  }
 
   async onToolInvoke(request: ToolRequest, connection: RpcConnection): Promise<void> {
-    const toolCallId = request.toolCallId ?? "";
-    const toolName = request.toolName ?? "";
-    const args = request.params ?? {};
-    let content: string;
-    try {
-      content = await this.run(toolName, args, request.permission ?? "auto");
-      connection.notify("tool/result", { toolCallId, ok: true, result: content });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      connection.notify("tool/result", { toolCallId, ok: false, error: message });
+    const sessionId = request.sessionId;
+    const mutation = ["write_file", "edit_file", "delete_file", "revert_file"].includes(request.toolName ?? "");
+    let result: Record<string, unknown> | undefined;
+    await this.executions.invoke(request, connection,
+      (method, params) => {
+        if (method === "tool/result") {
+          // 保留旧 Core 支持的请求式结果，新 Core 也接受该格式。
+          result = params;
+        } else { connection.notify(method, params); }
+      },
+      (context) => this.run(context.request.toolName ?? "", context.request.params ?? {},
+        context.request.permission ?? "preview", context));
+    if (result) { void connection.request("tool/result", result).catch(() => this.executions.disconnect(connection)); }
+    if (mutation && sessionId && this.syncReview) {
+      // 摘要不占文件临界区，也不延长已完成工具的执行预算。
+      try { await this.syncReview(sessionId, connection); }
+      catch { /* 同步入口已报告错误，不能把真实落盘结果改成未执行。 */ }
     }
+  }
+
+  cancel(connection: RpcConnection, taskId: string, invocationId?: string): void {
+    this.executions.cancel(connection, taskId, invocationId);
+  }
+
+  disconnect(connection: RpcConnection): void {
+    this.executions.disconnect(connection);
   }
 
   private async run(
     toolName: string,
     args: Record<string, unknown>,
     permission: string,
+    context: ToolContext,
   ): Promise<string> {
     switch (toolName) {
       case "read_file":
-        return this.readFile(args);
+        return this.readFile(args, context);
       case "list_dir":
         return this.listDir(args);
       case "search_code":
@@ -78,15 +184,12 @@ export class ToolRunner {
       case "git_diff":
         return this.gitDiff(args);
       case "write_file":
-        return this.writeFile(args);
       case "edit_file":
-        return this.editFile(args);
       case "delete_file":
-        return this.deleteFile(args);
       case "revert_file":
-        return this.revertFile(args);
+        return this.changeFile(args, permission, context);
       case "run_command":
-        return this.runCommand(args, permission);
+        return this.runCommand(args, permission, context);
       case "diagnostics":
         return this.diagnostics(args);
       default:
@@ -113,14 +216,6 @@ export class ToolRunner {
     return relative(resolve(this.projectRoot), path).split(sep).join("/") || basename(path);
   }
 
-  private async readText(path: string): Promise<string> {
-    const stat = await fs.stat(path);
-    if (stat.size > MAX_FILE_BYTES) {
-      throw new Error(`文件过大（${stat.size} 字节），请用 start_line/end_line 指定范围`);
-    }
-    return fs.readFile(path, "utf-8");
-  }
-
   private numberArg(args: Record<string, unknown>, key: string): number | undefined {
     const value = args[key];
     const parsed = typeof value === "number" ? value : Number(value);
@@ -145,29 +240,15 @@ export class ToolRunner {
     }
   }
 
-  private async persist(path: string, content: string): Promise<void> {
-    await fs.mkdir(dirname(path), { recursive: true });
-    await fs.writeFile(path, content, "utf-8");
-    const document = vscode.workspace.textDocuments.find(
-      (doc) => doc.uri.fsPath === path,
-    );
-    if (document?.isDirty) {
-      await document.save();
-    }
-  }
-
-  // Persist unsaved editor buffers so the agent never overwrites user edits.
-  // 先把未保存的编辑器内容落盘，避免覆盖用户正在编辑的内容。
-  private async flushDocuments(): Promise<void> {
-    const dirty = vscode.workspace.textDocuments.filter((doc) => doc.isDirty);
-    await Promise.all(dirty.map((doc) => doc.save()));
-  }
-
   // ------------------------------------------------------------------ tools
 
-  private async readFile(args: Record<string, unknown>): Promise<string> {
-    const path = this.resolvePath(args.path);
-    const text = await this.readText(path);
+  private async readFile(args: Record<string, unknown>, context: ToolContext): Promise<string> {
+    const service = await this.changeService();
+    const file = await service.capture(this.stringArg(args, "path"));
+    if (file.version.bytes === null) { throw new ChangeError("FILE_NOT_FOUND", "文件不存在。"); }
+    const text = decodeText(file.version.bytes).text;
+    context.check();
+    service.remember(context.request.taskId || "legacy", context.request.agentId || "legacy", file);
     if (!text) {
       return "（空文件）";
     }
@@ -306,78 +387,70 @@ export class ToolRunner {
       : output;
   }
 
-  private async writeFile(args: Record<string, unknown>): Promise<string> {
-    const path = this.resolvePath(args.path);
-    const content = this.stringArg(args, "content");
-    await this.flushDocuments();
-    const before = await fs.readFile(path, "utf-8").catch(() => "");
-    if (!(await confirmEdit(this.relativeLabel(path), before, content))) {
-      throw new Error(`用户拒绝：未写入 ${this.relativeLabel(path)}`);
+  private async changeFile(args: Record<string, unknown>, permission: string, context: ToolContext): Promise<string> {
+    const service = await this.changeService(), call = context.request;
+    const sessionId = call.sessionId || `legacy:${call.taskId || "unknown"}`;
+    const replay = await service.replay(context.persistentId, context.fingerprint, sessionId, op => this.recordChange(op, context));
+    if (replay) { context.committed = true; return this.changeResult(replay, context); }
+    const file = await service.capture(this.stringArg(args, "path"));
+    const original = file.version.bytes === null ? undefined : decodeText(file.version.bytes);
+    if (original) { file.version.charset = original.charset; file.version.bom = original.bom; }
+    let request: EditRequest = { invocationId: context.persistentId, fingerprint: context.fingerprint,
+      sessionId, taskId: call.taskId || "legacy", agentId: call.agentId || "legacy", toolCallId: call.toolCallId || context.persistentId,
+      toolName: call.toolName!, path: file.path.path, pathKey: file.path.pathKey };
+    let after: FileVersion;
+    if (call.toolName === "revert_file") {
+      const restore = await service.restoreRequest(request, "revert");
+      request = restore.request; after = restore.after;
+    } else {
+      if (args.expected_hash !== undefined && typeof args.expected_hash !== "string") {
+        throw new ChangeError("FILE_CHANGED", "expected_hash 必须是 SHA-256 字符串。");
+      }
+      service.checkRead(request.taskId, request.agentId, file, args.expected_hash as string | undefined);
+      if (call.toolName !== "write_file" && !original) { throw new ChangeError("FILE_NOT_FOUND", "文件不存在。"); }
+      if (call.toolName === "delete_file") {
+        after = { bytes: null };
+        await context.approval(signal => confirmAction(t("confirm.delete", file.path.path), signal));
+      } else {
+        let content: string;
+        if (call.toolName === "write_file") {
+          if (typeof args.content !== "string") { throw new ChangeError("INVALID_ARGUMENT", "缺少参数 content。"); }
+          content = args.content;
+        } else {
+          const oldText = this.stringArg(args, "old_string"), before = original!.text;
+          if (!oldText || typeof args.new_string !== "string") { throw new ChangeError("INVALID_ARGUMENT", "old_string 不能为空，new_string 必须是文本。"); }
+          const first = before.indexOf(oldText);
+          if (first < 0 || (args.replace_all !== true && before.indexOf(oldText, first + 1) >= 0)) {
+            throw new ChangeError("EDIT_MATCH_FAILED", "原文不存在或匹配多处，请重新读取并提供唯一上下文。");
+          }
+          content = args.replace_all === true ? before.split(oldText).join(args.new_string)
+            : before.slice(0, first) + args.new_string + before.slice(first + oldText.length);
+        }
+        after = { bytes: encodeText(content, original), charset: original?.charset ?? "UTF-8", bom: original?.bom ?? "", attributes: file.version.attributes };
+        if (permission !== "auto" && !this.skipPreview(call.toolName)) {
+          await context.approval(signal => confirmEdit(file.path.path, original?.text ?? "", content, signal));
+        }
+      }
     }
-    this.snapshots.set(path, before);
-    await this.persist(path, content);
-    return `已写入 ${this.relativeLabel(path)}（${content.length} 字符）`;
-  }
-
-  private async editFile(args: Record<string, unknown>): Promise<string> {
-    const path = this.resolvePath(args.path);
-    const oldText = this.stringArg(args, "old_string");
-    const newText = this.stringArg(args, "new_string");
-    if (!oldText) {
-      throw new Error("old_string 不能为空");
-    }
-    await this.flushDocuments();
-    const before = await fs.readFile(path, "utf-8").catch(() => {
-      throw new Error(`文件不存在: ${this.relativeLabel(path)}`);
+    context.running();
+    const operation = await service.apply(request, file, after, {
+      check: () => context.check(), committed: () => { context.committed = true; },
+      prepared: op => this.recordChange(op, context),
     });
-    const first = before.indexOf(oldText);
-    if (first < 0) {
-      throw new Error("未找到 old_string，请先用 read_file 确认原文（注意缩进与换行）");
-    }
-    const replaceAll = args.replace_all === true;
-    if (!replaceAll && before.indexOf(oldText, first + 1) >= 0) {
-      throw new Error("old_string 匹配到多处，请提供更长的上下文或设置 replace_all=true");
-    }
-    const after = replaceAll
-      ? before.split(oldText).join(newText)
-      : before.slice(0, first) + newText + before.slice(first + oldText.length);
-
-    if (!(await confirmEdit(this.relativeLabel(path), before, after))) {
-      throw new Error(`用户拒绝：未修改 ${this.relativeLabel(path)}`);
-    }
-    this.snapshots.set(path, before);
-    await this.persist(path, after);
-    return `已修改 ${this.relativeLabel(path)}${replaceAll ? "（替换全部匹配）" : "（1 处）"}`;
+    return this.changeResult(operation, context);
   }
 
-  private async deleteFile(args: Record<string, unknown>): Promise<string> {
-    const path = this.resolvePath(args.path);
-    await this.flushDocuments();
-    const before = await fs.readFile(path, "utf-8").catch(() => {
-      throw new Error(`文件不存在: ${this.relativeLabel(path)}`);
-    });
-    if (!(await confirmAction(`Agent 想要删除 ${this.relativeLabel(path)}，是否允许？`))) {
-      throw new Error(`用户拒绝：未删除 ${this.relativeLabel(path)}`);
-    }
-    this.snapshots.set(path, before);
-    await fs.unlink(path);
-    return `已删除 ${this.relativeLabel(path)}（可用 revert_file 恢复）`;
+  private recordChange(operation: EditOperation, context: ToolContext): void {
+    if (!context.changeRefs.includes(operation.changeId)) { context.changeRefs.push(operation.changeId); }
   }
-
-  private async revertFile(args: Record<string, unknown>): Promise<string> {
-    const path = this.resolvePath(args.path);
-    const previous = this.snapshots.get(path);
-    if (previous === undefined) {
-      throw new Error(`没有可回退的快照: ${this.relativeLabel(path)}`);
-    }
-    this.snapshots.delete(path);
-    await this.persist(path, previous);
-    return `已回退 ${this.relativeLabel(path)} 到上一次修改前`;
+  private changeResult(operation: EditOperation, context: ToolContext): string {
+    this.recordChange(operation, context);
+    return `已完成 ${operation.toolName}: ${operation.path}（已记录可恢复变更）`;
   }
 
   // ---------------------------------------------------------------- terminal
 
-  private async runCommand(args: Record<string, unknown>, permission: string): Promise<string> {
+  private async runCommand(args: Record<string, unknown>, permission: string, context: ToolContext): Promise<string> {
     const command = this.stringArg(args, "command").trim();
     if (!command) {
       throw new Error("缺少参数 command");
@@ -395,14 +468,11 @@ export class ToolRunner {
     // Only allowlisted commands arrive as "auto"; everything else asks first.
     // 只有白名单内的命令会是 auto，其余都会先弹窗确认。
     if (permission !== "auto") {
-      const approved = await confirmAction(
-        `Agent 请求在 ${this.relativeLabel(cwd)} 执行命令：\n\n${command}\n\n允许后才会运行。`,
-      );
-      if (!approved) {
-        throw new Error(`用户拒绝：未执行命令 ${command}`);
-      }
+      await context.approval((signal) => confirmAction(
+        t("confirm.command", this.relativeLabel(cwd), command), signal));
     }
-    return this.exec(command, cwd, timeoutSec);
+    context.running();
+    return this.exec(command, cwd, timeoutSec, context);
   }
 
   // -------------------------------------------------------------- diagnostics
@@ -452,20 +522,28 @@ export class ToolRunner {
     return JSON.stringify({ count: kept.length, truncated, items: kept });
   }
 
-  private exec(command: string, cwd: string, timeoutSec: number): Promise<string> {
+  private exec(command: string, cwd: string, timeoutSec: number, context: ToolContext): Promise<string> {
     // Windows goes through cmd with a UTF-8 code page so Chinese output is readable;
     // the command string itself is passed verbatim, never rewritten.
     // Windows 先切 UTF-8 代码页，中文输出才不会乱码；命令本身原样传入。
     const line = process.platform === "win32" ? `chcp 65001>nul & ${command}` : command;
     return new Promise<string>((done, fail) => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutSec * 1000);
+      context.check();
       const child = spawn(line, {
-        cwd,
-        shell: true,
-        windowsHide: true,
-        signal: controller.signal,
+        cwd, shell: true, windowsHide: true, detached: process.platform !== "win32",
       });
+      let timedOut = false;
+      const stop = (): void => {
+        if (!child.pid) { return; }
+        if (process.platform === "win32") {
+          const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true });
+          killer.on("error", () => child.kill());
+        } else {
+          try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+        }
+      };
+      const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutSec * 1000);
+      context.signal.addEventListener("abort", stop, { once: true });
       let captured = "";
       let settled = false;
       const collect = (chunk: Buffer): void => {
@@ -478,19 +556,16 @@ export class ToolRunner {
       child.stderr?.on("data", collect);
       child.on("error", (error: NodeJS.ErrnoException) => {
         clearTimeout(timer);
+        context.signal.removeEventListener("abort", stop);
         if (settled) {
           return;
         }
         settled = true;
-        if (error.name === "AbortError") {
-          const body = captured.trim() ? `\n${truncateOutput(captured.trim())}` : "，无输出";
-          done(`已终止（超时 ${timeoutSec} 秒）${body}`);
-          return;
-        }
-        fail(new Error(`执行失败: ${error.message}`));
+        fail(new ToolFailure("COMMAND_FAILED", `执行失败: ${error.message}`));
       });
       child.on("close", (code) => {
         clearTimeout(timer);
+        context.signal.removeEventListener("abort", stop);
         if (settled) {
           return;
         }
@@ -500,7 +575,14 @@ export class ToolRunner {
         const hint = code === null || code === 0
           ? ""
           : "（命令未成功，请根据上面的输出定位原因）";
-        done(`${body}\n${status}${hint}`);
+        if (context.signal.aborted || timedOut) {
+          fail(new ToolFailure(timedOut ? "TOOL_TIMEOUT" : "CANCELLED",
+            `${body}\n命令已停止`, "cancelled"));
+        } else if (code !== 0) {
+          fail(new ToolFailure("COMMAND_FAILED", `${body}\n${status}${hint}`));
+        } else {
+          done(`${body}\n${status}`);
+        }
       });
     });
   }

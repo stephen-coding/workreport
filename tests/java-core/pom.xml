@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <groupId>com.workreport</groupId>
+    <artifactId>agent-shell-core-tests</artifactId>
+    <version>1.0-SNAPSHOT</version>
+    <!-- 独立验证不依赖 IDE 的逻辑；不替代 JDK 25 下的插件构建。 -->
+    <properties>
+        <maven.compiler.release>21</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    </properties>
+    <dependencies>
+        <dependency>
+            <groupId>com.google.code.gson</groupId>
+            <artifactId>gson</artifactId>
+            <version>2.10.1</version>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>5.10.2</version>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+    <build>
+        <directory>${project.basedir}/../../target/java-core-tests</directory>
+        <sourceDirectory>${project.basedir}/../../src/main/java</sourceDirectory>
+        <testSourceDirectory>${project.basedir}/../../src/test/java</testSourceDirectory>
+        <testResources>
+            <testResource><directory>${project.basedir}/../fixtures</directory></testResource>
+        </testResources>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.13.0</version>
+                <configuration>
+                    <includes>
+                        <include>com/workreport/agent/changes/*.java</include>
+                        <include>com/workreport/agent/rpc/RpcPending.java</include>
+                        <include>com/workreport/agent/tools/ToolExecutionContext.java</include>
+                        <include>com/workreport/agent/tools/ToolExecutionQueue.java</include>
+                        <include>com/workreport/agent/tools/ToolResult.java</include>
+                        <include>com/workreport/agent/tools/CommandProcess.java</include>
+                        <include>com/workreport/agent/tools/FileText.java</include>
+                    </includes>
+                    <testIncludes>
+                        <testInclude>com/workreport/agent/changes/*Test.java</testInclude>
+                        <testInclude>com/workreport/agent/rpc/RpcPendingTest.java</testInclude>
+                        <testInclude>com/workreport/agent/tools/*Test.java</testInclude>
+                    </testIncludes>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.2.5</version>
+                <configuration><useModulePath>false</useModulePath></configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

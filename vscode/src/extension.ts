@@ -5,6 +5,7 @@ import * as vscode from "vscode";
 import { InlineCompletionProvider } from "./inline";
 import { ChatPanel } from "./panel";
 import { CoreSession } from "./session";
+import { t } from "./strings";
 
 export function activate(context: vscode.ExtensionContext): void {
   const panel = new ChatPanel(context.extensionUri);
@@ -26,6 +27,9 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("agentCoder.restartCore", () => session.restart()),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration("agentCoder")) {
+        // The write gate reads the mode too, so the settings page and the panel stay in step.
+        // 写入门控也读这个模式：设置页与面板的切换必须一致。
+        session.refreshEditMode();
         session.pushSettings();
       }
     }),
@@ -35,8 +39,8 @@ export function activate(context: vscode.ExtensionContext): void {
 
   void session.ensureStarted().catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
-    panel.appendSystem(`[错误] ${message}`);
-    panel.setStatus("启动失败");
+    panel.appendSystem(t("sys.error", message));
+    panel.setStatus(t("status.startFailed"));
     void vscode.window.showErrorMessage(`Agent Coder: ${message}`);
   });
 }
