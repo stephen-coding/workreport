@@ -1,6 +1,6 @@
 # Agent Coding Assistant 使用手册
 
-> 适用版本：**3.4.0** ｜ 适用 IDE：**IntelliJ IDEA 2025.2 ~ 2026.3**（`since-build=252` / `until-build=263.*`）
+> 适用版本：**3.7.0** ｜ 适用 IDE：**IntelliJ IDEA 2025.2 ~ 2026.3**（`since-build=252` / `until-build=263.*`）
 >
 > 本手册面向使用者。想了解内部实现（RPC 协议、FIM 补全原理、向量检索细节），
 > 请看 [技术详情文档](docs/INLINE_COMPLETION_AND_SEMANTIC_INDEX.md)。
@@ -34,7 +34,7 @@ JetBrains 官方文档称它为 **Inline Completion**，本插件统一译作 **
 |---|---|---|
 | 对话式编码 | 描述任务，Agent 自己读文件、搜代码、改代码、跑验证 | 底部 **AgentCoder** 工具窗口 |
 | 多模型切换 | 设置页维护模型列表，面板下拉框随时切换，无需重启 IDE | 面板右上「模型:」下拉 |
-| 工具执行 | 读写文件、正则搜索、Git 日志/diff、目录浏览，写操作按「编辑模式」落盘或先看 diff；`run_command` 跑构建/测试（白名单直跑、其余确认、危险命令拒绝），`diagnostics` 读 IDE 诊断，`todo_write` 维护任务清单 | 对话中自动触发 |
+| 工具执行 | 读写文件、正则搜索、Git 日志/diff、目录浏览，写操作按「编辑模式」落盘或先看 diff；`run_command` 跑构建/测试（受信任工作区里的结构化 argv 可自动执行、shell 命令行逐次确认、发布/推送/历史重写直接拒绝），`diagnostics` 读 IDE 诊断，`todo_write` 维护任务清单 | 对话中自动触发 |
 | 模型提问 | 确实缺关键信息时用 `ask_user` 在对话区提问（1~3 题、单选/多选/自定义），作答后同一轮继续；跳过则带假设继续 | 对话中自动 |
 | 不挑文件编码 | `read_file` / `search_code` 自动识别 UTF-8 / UTF-16（BOM）/ GBK；写回保持原编码 | 对话中自动 |
 | 文本工具调用兜底 | 模型把 `<tool_call>` 写进正文（端点没开 `--tool-call-parser` 时常见）也照样执行 | 对话中自动 |
@@ -46,6 +46,8 @@ JetBrains 官方文档称它为 **Inline Completion**，本插件统一译作 **
 | 记忆 | 跨会话记住偏好与结论（本地 SQLite）；对话里的偏好/纠正先落成「记忆候选」，由你确认、编辑或忽略 | 对话中自动；面板「记忆」 |
 | 子代理 | 主代理自动把审查 / 排查 / 补测试拆给 4 个只读角色并行做（角色可自定义模型档位与输出格式） | 对话中自动 |
 | Agent 团队 | 可选地启用多成员协作：成员调研/实现/测试/审查，实现前给一次预审，交付物进团队黑板 | 输入区「团队」下拉 |
+| 工作区信任 | 受限工作区（未授予信任）不启动命令、不读项目源码、不建索引、不起 MCP；授权入口就出现在失败发生的位置 | 失败提示里点「授予信任」 |
+| 验证证据 | 只有你在设置里批准的验证档案（构建/测试命令）产生的记录才算证据；退出码 0 不等于测试通过，有未保存改动时自动降级为「不确定」 | 设置页「可靠性」卡片 |
 
 ---
 
@@ -63,7 +65,7 @@ JetBrains 官方文档称它为 **Inline Completion**，本插件统一译作 **
 
 ### 2.2 安装步骤
 
-1. 拿到 `workreport-ai-assistant-3.4.0.zip`（Release 下载，或本地 `powershell -File scripts/build_plugin.ps1` 生成）
+1. 拿到 `workreport-ai-assistant-3.7.0.zip`（Release 下载，或本地 `powershell -File scripts/build_plugin.ps1` 生成）
 2. IDEA → `Settings` → `Plugins` → ⚙️ → `Install Plugin from Disk...`
 3. 选择该 zip → `Restart IDE`
 4. 重启后底部出现 **AgentCoder** 工具窗口；菜单 `Tools` 下多出 **「模型设置…」** 与 `生成今日日报`
@@ -84,11 +86,11 @@ JetBrains 官方文档称它为 **Inline Completion**，本插件统一译作 **
 - Agent 面板输入区工具栏的 **「设置」** 按钮
 
 > 找不到入口时也可以按 **`Ctrl+Shift+A`**，输入 `模型设置` 直接跳转；
-> 如果 `Tools` 菜单里没有这一项，说明装的是 v2.2.0 或更早的包，需重新安装 `3.4.0` 的 zip。
+> 如果 `Tools` 菜单里没有这一项，说明装的是 v2.2.0 或更早的包，需重新安装 `3.7.0` 的 zip。
 
 ### 3.2 配置模型（必做）
 
-设置页按主题分成若干**圆角卡片**（模型与端点 / Agent 行为 / 编辑器与索引 / Git 日报 / MCP 服务 / 命令白名单 / Core 运行环境），
+设置页按主题分成若干**圆角卡片**（模型与端点 / Agent 行为 / 编辑器与索引 / Git 日报 / MCP 服务 / 命令白名单（历史偏好） / Core 运行环境 / 可靠性），
 从上往下滑即可，不需要在表格里横向找列。
 
 「模型与端点」卡片左侧是模型列表，右侧是选中那条的表单：
@@ -131,6 +133,10 @@ DeepSeek（OpenAI 兼容）：
 | 编辑审阅模式 | 写入后审阅（默认）：先落盘并记账，可在「待处理变更」里 Diff/保留/撤销；写入前预览：每次写入先弹 diff 确认。两种模式删除文件都单独确认 | 写入后审阅 |
 | 回答语言 | 自动（默认）：使用与最新提问相同的自然语言，无法判断时跟随 IDE 界面语言；也可固定为简体中文或 English。用户明确提出的语言要求始终优先，代码、命令、路径、JSON 键名与错误原文不翻译 | 自动 |
 | Embedding 模型 | 语义索引用向量模型。Ollama 推荐 `nomic-embed-text`；OpenAI 兼容用 `text-embedding-3-small` | `nomic-embed-text` |
+| 验证模式 | `suggest`：只建议跑哪条已验证档案；`run_approved`：已批准的档案自动执行；`off`：不产生任何验证证据（交付时明确标注未验证） | `suggest` |
+| 验证档案 | 你批准的检查命令（JSON 数组，每项 `profileId` / `executable` / `args` / `label`）。只有可执行基名与参数逐项对得上的运行才能成为证据——包装脚本不能借用档案权限 | 空 |
+| 根 token 预算 | 单个任务（含所有子代理/团队成员）的 token 总上限，派发前预留，并行子代理无法透支 | `100000` |
+| 索引文件上限 | 语义索引最多收录多少个文件，超限会在建索引结果里如实报告截断 | `50000` |
 | Core 可执行文件 / Core 目录 / Python 解释器 | 仅开发调试需要；插件 zip 已内置 Core，一般留空 | 空 |
 
 **保存后何时生效**：点 `Apply`/`OK` 后，模型 / 端点 / MCP 配置**立即下发**给运行中的 Core（下一条消息即按新配置执行），
@@ -505,6 +511,7 @@ D  …/legacy/OldReporter.java            −41    待处理   [Diff][保留][�
 | 收录文件类型 | `.py .java .kt .kts .scala .go .rs .c/.h/.cpp .cs .ts/.tsx .js/.jsx .vue .rb .php .swift .dart .lua .sh .ps1 .sql .md .rst .html .css/.scss .yml/.yaml .toml .gradle .xml .json` |
 | 跳过目录 | `.git .idea .gradle .venv venv node_modules __pycache__ target build dist out vendor .next .nuxt coverage .mypy_cache .pytest_cache .tox bin obj` |
 | 单文件上限 | 400 KB |
+| 文件数上限 | 由 `indexMaxFiles` 控制（默认 50000），超限在建索引结果里如实报告截断 |
 | 单块上限 | 2400 字符，整块参与检索（返回时按 1200 字符截断展示） |
 
 ### 6.4 增量与重建
@@ -522,6 +529,7 @@ D  …/legacy/OldReporter.java            −41    待处理   [Diff][保留][�
 ├── sessions/        # 历史会话（每个会话一个 JSON，v2.4.0 起）
 ├── sessions.db      # 历史会话全文索引（sessions_text 镜像 + FTS5 trigram，v3.0.0 起）
 ├── changes-v1/      # 变更账本（manifest + SHA-256 字节快照，v3.4.0 起）
+├── executions-v1/   # 命令尝试日志（intent → 终态，只记身份/目录/退出码，v3.7.0 起）
 └── code_index.db    # 语义索引（code_files / code_chunks 两表，向量以 BLOB 存同一文件）
 ```
 
@@ -663,7 +671,7 @@ timeout_sec: 180
 |---|---|---|
 | `readonly` | 读类工具 + `git_log` / `git_diff` | 与临时子代理同级 |
 | `write` | 读类 + `write_file` / `edit_file` / `revert_file` | 写入后审阅下改动进「待处理变更」；写入前预览下需预审通过或逐次确认 |
-| `command` | 读类 + `run_command` | 命令判定仍在 Core（白名单 / 危险命令拒绝） |
+| `command` | 读类 + `run_command` | 命令判定仍在 Core（形态 / 可执行身份 / 工作目录 / 危险命令） |
 
 内置一个 `software-dev-team`：调研员（只读）+ 全栈工程师（可写）+ 测试工程师（可写+终端）+ 代码审查员（只读）。
 
@@ -674,7 +682,7 @@ timeout_sec: 180
 | 允许 | 本阶段的常规写入不再逐文件确认（写入后审阅下改动仍进「待处理变更」，可 Diff / 撤销） |
 | 拒绝 | 普通写入回到逐次确认；写入后审阅下仍照常落盘记账 |
 
-> 预审只豁免「常规写」：`delete_file`、白名单外命令与危险命令依旧逐次确认/拒绝。
+> 预审只豁免「常规写」：`delete_file`、未获授权的命令与危险命令依旧逐次确认/拒绝。
 
 **其他要点**
 
@@ -697,6 +705,7 @@ timeout_sec: 180
 | 记忆 | 不发送（除被召回注入对话时） | `memory.db` + `memories/*.md` |
 | API Key | 不发送给第三方 | IntelliJ PasswordSafe（系统密钥链，按模型名分开存） |
 | Git 历史 | 仅在报告 Skill 中经 `git_log` 读取，随报告发送给模型端点 | 不落盘 |
+| 命令执行记录 | 不发送 | `~/.agent/data/<项目哈希>/executions-v1/journal.jsonl`：只记命令身份、工作目录、请求哈希与退出码，**不记环境变量取值**；重启后只对账、绝不重放 |
 | 本地用量统计 | 不上报、不含用户标识（只记模型名、tokens、耗时、工具次数） | `~/.agent/logs/usage.jsonl`（每个任务一行，超 10 MB 轮转为 `usage-YYYYMM.jsonl`） |
 | 变更快照 | 不上送，仅用于 Diff / 撤销 | `~/.agent/data/<项目哈希>/changes-v1/`（SHA-256 字节快照，单项 4 MiB、项目 256 MiB，终结记录 14 天） |
 
@@ -932,7 +941,7 @@ v2.4.7 及更早版本：同一个会话聊得越久，下一次发送前的等�
 - **端点没把思考单独返回**：`chat/reasoning` 只转发 `delta.reasoning_content` / `delta.reasoning`（vLLM 需 `--reasoning-parser qwen3`，DeepSeek-R1 类用 `deepseek_r1`）与 Ollama 的 `message.thinking`（需模型自身支持 thinking）。都没开时，模型把思考混在 `content` 里，界面上就是普通正文，不会有折叠行
 - **只有折叠行、没有正文**：这一轮以工具调用结束，思考行会留着；点标题随时可展开全文
 - **思考不进历史**：Core 只把思考实时发给界面，不写进会话历史，重开会话看不到；需要留档就让 Agent 把结论落到文件
-- **旧版 Core 不读思考字段**：3.3.0 之前的 Core 会直接丢弃；确认插件与 `AGENT_CORE_EXE` 指向的是新构建（`agent-core --version` 应为 3.4.0）
+- **旧版 Core 不读思考字段**：3.3.0 之前的 Core 会直接丢弃；确认插件与 `AGENT_CORE_EXE` 指向的是新构建（`agent-core --version` 应为 3.7.0）
 
 ---
 
@@ -952,7 +961,7 @@ v2.4.7 及更早版本：同一个会话聊得越久，下一次发送前的等�
 | `delete_file` | 删除文件 | 需确认（两种编辑模式都确认） |
 | `revert_file` | 回退本会话最后一次修改（会话内存快照） | 自动 |
 | `diagnostics` | 读 IDE 当前的编译错误 / 告警（可按路径与级别过滤，最多 50 条） | 自动 |
-| `run_command` | 在项目目录跑一条命令（构建/测试/只读类白名单直跑，其余逐次确认，`rm -rf` / `git push` / `format` 等危险命令直接拒绝；默认 120 秒超时） | 白名单自动 / 其余确认 / 危险拒绝 |
+| `run_command` | 在项目目录跑一条命令（优先结构化 `argv`：受信任工作区里的只读探查可自动执行；`shell` 命令行逐次确认；发布/推送/历史重写与 `rm -rf` / `format` 等危险操作直接拒绝；默认 120 秒超时） | 只读探查自动 / 其余确认 / 危险拒绝 |
 | `todo_write` | 维护本次任务清单（整表覆盖，同步到面板待办条目，随会话落盘） | 自动 |
 | `ask_user` | 向用户提问（1~3 题、每题 2~4 个选项 + 自定义答案），阻塞等待作答后继续；跳过或界面不可用时带假设继续 | 自动 |
 | `semantic_search` | 语义检索代码块 | 自动 |

@@ -201,6 +201,20 @@ label.setFont(JBFont.h1());
 |---|---|---|
 | `tool-lifecycle-v2` | `tool/invoke` 带 `invocationId` 与分阶段预算；新增 `tool/progress`、`tool/cancel` 与 `chat/toolStart` / `chat/toolEnd` 的 `invocationId` | 退回旧的单次 `tool/invoke` 请求/响应，Shell 串行执行写操作，不显示单独进度 |
 | `change-review-v1` | `after_apply` 写入、`changes/update` / `changes/snapshot` 账本与恢复核对 | 自动降为逐次 `before_apply` 预览，不提供 Keep / Undo；输入区模式 chip 如实显示当前行为 |
+| `workspace-trust-v1` | 握手后下发 `workspace/trust`（`state` / 单调 `epoch` / `root`）；受限工作区禁执行、禁项目资产读取、禁索引、禁 MCP | Core 不做信任门控，保持旧行为；Shell 仍按自己的能力与提示运行 |
+| `execution-recovery-v1` | Shell 上报 `runtime/reconcile` 分页快照（每页 100 条），Core 导入终态、只有意图保持 `unknown` | 旧 Core 以 `unknown method` 拒绝该请求，Shell 保留本地日志、不做核对 |
+| `command-policy-v1` | `tool/invoke` 带 `execution`（`mode` / `executable` / `args` / `cwd` / `requestHash` / `category`） | Shell 回退到模型自己给的 `argv` / `command`，由 Shell 自行确认 |
+| `verification-evidence-v1` | `tool/result` 可带 `verification` 事实（仅已批准档案）；Core 据此写验证记录并可失效 | Core 忽略 `verification` 字段，不产生证据 |
+| `root-budget-v1` | 根级 token 预算在派发前预留，并发子代理无法透支 | 预算在 Core 内部按 `rootTokenBudget`（默认 100000）生效，与本能力无关；缺声明只意味着 Shell 不读取 `usage/status` 的预算快照 |
+| `code-navigation-v1` | 新增 `code_navigation` 工具（定义 / 引用 / 符号，2 秒 / 200 条上限，明确 `status`） | 工具不可用，模型改用 `search_code` / `read_file` |
+| `index-policy-v1` | 忽略策略（含 `.agentignore`）与代际原子发布；忽略文件变化触发 `index/policyChanged` | 策略与代际发布都在 Core 内部执行，与协商无关；缺声明只意味着 Shell 收不到 `index/policyChanged` 提示 |
+| `task-outcomes-v1` | 终态明确区分 `succeeded` / `failed` / `cancelled` / `not_executed` / `unknown` | Core 照常下发全部终态字段，旧 Shell 忽略不认识的字段、只按 `done` 收尾 |
+
+3.7.0 起持久化设置新增四个字段：`verificationMode`（`suggest` / `run_approved` / `off`）、
+`verificationProfiles`（JSON 数组）、`rootTokenBudget`（默认 100000）、`indexMaxFiles`（默认 50000）。
+旧设置文件读不到时用默认值，未知取值一律回落默认；`settings/update` 对应下发
+`verification_mode` / `verification_profiles` / `root_token_budget` / `index_max_files`，
+旧 Core 忽略多余字段，旧 Shell 不下发时 Core 用同一套默认值。
 
 两边都声明才启用；旧 Shell 不认识 `changes/*` 这类新通知时直接忽略，旧 Core 收到未知请求只回
 一条 `unknown method: <名称>`（`PROTOCOL_ERROR`）错误，不会破坏已有会话。

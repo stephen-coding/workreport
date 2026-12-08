@@ -3,6 +3,23 @@
 Mirror of `plugin.xml` `<change-notes>`: every released version gets one section here, and the
 Marketplace entry is copied from it. Core, Shell and VS Code Shell share the numbered release.
 
+## 3.7.0
+
+可靠性优先：先确认信任再执行、命令授权结构化、执行记录可核对、验证结论有证据、成本有硬上限。三阶段（3.5 执行安全与恢复 / 3.6 可靠代码理解 / 3.7 验证交付与成本）合成一个构建，Core 与 IntelliJ、VS Code 两个 Shell 同步落地。
+
+- **工作区信任（`workspace-trust-v1`）**：受限工作区不启动进程、不读项目资产、不建索引、不起 MCP，保留历史与安全阅读。两端在 `ide/hello` 后立即下发 `workspace/trust`（`state` / 单调 `epoch` / `root`），Core 拒绝旧 epoch 与其他根目录的授权；握手、重连与重新授予信任都会重新对账。IntelliJ 用平台「受信任项目」状态，VS Code 用 `workspace.isTrusted`，信任结论变化时 epoch +1（多根工作区首次目录变化也算新授权范围）。失败位置直接给授权入口（`chat/error` 的 `TRUST_REQUIRED`），不把用户指向做不了这件事的设置页。
+- **结构化命令授权（`command-policy-v1`）**：`run_command` 由 Core 归一化成 `argv` 或 `shell` 两种形态，附可执行身份、项目内规范 `cwd`、`requestHash` 与类别（`inspect` / `build_test` / `arbitrary` / `forbidden`）；授权是一次性 grant，绑定请求哈希、可执行基名、cwd、配置摘要与任务，用尽即失效，配置变化一律吊销。Shell 侧只负责启动与记账：`argv` 不经 shell 直接启动，`shell` 字符串每次都重新确认，Windows 批处理仍要走 `cmd.exe`（例外在确认卡上可见），超时用 `taskkill /T /F`（POSIX 用进程组）杀整棵树。自动执行只存在于受信任工作区里的结构化只读 `argv`；旧的白名单前缀降级为确认卡上的提示（设置页与文案同步更新），`smoke_command` 覆盖「未授信被拒 → 授信 → argv 自动 / shell 确认 / 两种形态均拒绝」。
+- **运行时记录与恢复（`execution-recovery-v1`）**：两端各写一份 `executions-v1/journal.jsonl`——进程存在之前写意图，结束后写终态（含退出码与 changeRefs）。Core 重启后通过 `runtime/reconcile`（`snapshotId` / `page` / `pages` / `complete` 分页，每页上限 100 条）合并：有终态就导入，只有意图保持 `unknown`，缺页或不完整的快照不会清除不确定状态，**任何情况都不重放**。日志超过 4 MiB 压缩到未决记录，磁盘写失败不影响已完成的结果。
+- **显式终态与结果核对（`task-outcomes-v1`）**：`tool/result` 的 `state` 明确区分 `succeeded` / `failed` / `cancelled` / `not_executed` / `unknown`；取消与超时不再伪装成功，没有退出码就如实缺失；同一 `invocationId` 重复结果不重复计入用量。
+- **验证证据（`verification-evidence-v1`）**：只有用户在设置里批准的验证档案（`verificationProfiles`：`profileId` / `executable` / `args` / `label`）才能产生记录，且必须精确命中可执行基名与逐项参数——包装脚本不能借用档案权限。未批准档案的运行仍会记录但一律 `inconclusive`；退出码 0 不等于「测试通过」；运行时有未保存文档（`dirty`）把通过降级为 `inconclusive`；源码/配置改动、撤销、手工编辑都会让旧的通过记录变 `stale`；`verificationMode` 为 `off` 时不产生任何证据。
+- **根级预算与成本上限（`root-budget-v1` / `index-policy-v1`）**：新增 `rootTokenBudget`（默认 100000），在派发工具调用之前预留额度，并行子代理无法透支；修复预算内 `reserve()` 在持有非可重入锁时调用自身统计导致的自锁。索引新增 `indexMaxFiles`（默认 50000）与代际原子发布，超限如实报告截断。
+- **代码导航（`code-navigation-v1`）**：新增 `code_navigation` 工具（定义 / 引用 / 符号），2 秒与 200 条双上限，`status` 明确为 `ok|unsupported|indexing|timeout|error`；IntelliJ 侧改为语言无关实现——只用 `PsiNamedElement` 与引用解析，不再依赖 Java 插件，因此装在无 Java 支持的 IDE 上也不会缺类。
+- **工作区变更提示**：两端新增 `WorkspaceMonitor`（IntelliJ `VFS_CHANGES` / VS Code `FileSystemWatcher`），去抖 400 ms、去重、忽略 `.git` / `node_modules` / `target` 等目录，只上报「哪些路径变了，不传内容」。忽略文件变更触发 `index/policyChanged`，其他路径让先前的验证证据失效（`workspace-changed`）。受限工作区不产生任何事件。
+- **设置项双端对齐**：新增 `verification_mode` / `verification_profiles` / `root_token_budget` / `index_max_files` 四个字段，`check-settings` 断言两端一致（现为 21 字段），IntelliJ 设置页新增「可靠性」卡片（验证模式、验证档案、根预算、索引上限与一键授予信任）。
+- **协议**：`protocolVersion` 保持 1.0，新增可选能力 `workspace-trust-v1` / `execution-recovery-v1` / `command-policy-v1` / `verification-evidence-v1` / `root-budget-v1` / `code-navigation-v1` / `index-policy-v1` / `task-outcomes-v1`；双方声明才启用，旧 Core 忽略多余字段，旧 Shell 不下发时 Core 用默认值（`suggest` / 100000 / 50000），两端可各自升级。
+- **验证**：Core `unittest` **542 例**（跳过 2）、9 个协议冒烟全过；`tests/java-core` **117 例**；插件 `mvn test` **144 例**（含 `AgentBundleParityTest` / `ResponseLanguageTest` / `EditReviewModeTest` 及变更账本、执行队列、命令进程用例）与 `mvn -DskipTests package` 通过；VS Code `npm test` **147 例**、`check:settings` 21 字段一致、`smoke` 与 `smoke:lifecycle` 通过。
+- **版本号收口**：`pom.xml`、`plugin.xml` 与内置 Core 可执行文件同步 3.7.0（`agent-core --version` 与 `core/hello.coreVersion` 都应是 3.7.0）。
+
 ## 3.4.0
 
 变更审阅：写入默认先落盘再审阅（Diff / 保留 / 撤销），并重构工具执行与回答语言。两个客户端（IntelliJ / VS Code）同步改造，保留 Core 决策、IDE Shell 写文件的架构。

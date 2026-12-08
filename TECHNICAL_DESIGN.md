@@ -3,7 +3,9 @@
 > **历史文档**：本文件描述的是 v2.0 重构前「日报生成器」的实现（`ReportToolWindowPanel` +
 > `ReportPolishService` 时代），保留用于对照。当前架构（Core / Shell 分离、工具循环、
 > 记忆 / Skill / MCP / 子代理）见 [README](README.md) 与
-> [docs/AGENT_REFACTOR_DETAILED_DESIGN.md](docs/AGENT_REFACTOR_DETAILED_DESIGN.md)。
+> [docs/AGENT_REFACTOR_DETAILED_DESIGN.md](docs/AGENT_REFACTOR_DETAILED_DESIGN.md)；
+> 3.5–3.7 的可靠性设计见
+> [docs/RELIABILITY_FIRST_PLUGIN_EVOLUTION_3.5-3.7.md](docs/RELIABILITY_FIRST_PLUGIN_EVOLUTION_3.5-3.7.md)。
 
 ## 项目概述
 

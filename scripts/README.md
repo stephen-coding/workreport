@@ -10,6 +10,8 @@
 
 `version-notes.zh.txt` 是 `bump_version.ps1` 读取中文文案与中文锚点的模板文件（8 行，勿随意增删行序）。
 
+旧版的 `scripts/publish_plugin.ps1` 已从仓库移除，发布只走 `upload_plugin_local.ps1`；`verify_all.ps1` / `verify_marketplace.ps1` 是发布前的校验脚本（见第五节）。
+
 ---
 
 ## 一、版本号升级：`bump_version.ps1`
@@ -136,22 +138,31 @@ $p.cdate
 
 ```powershell
 # 1. 升版本
-powershell -File scripts/bump_version.ps1 -Version 3.3.2 -DryRun
-powershell -File scripts/bump_version.ps1 -Version 3.3.2
+powershell -File scripts/bump_version.ps1 -Version 3.7.0 -DryRun
+powershell -File scripts/bump_version.ps1 -Version 3.7.0
 
-# 2. 打包（JDK 25）
+# 2. 全量校验（Core + 冒烟 + 三个 Shell，约 10 分钟，务必后台跑并落盘）
+$env:JAVA_HOME = 'D:\IntelliJ IDEA 2025.2.5\jbr'
+powershell -NoProfile -File scripts/verify_all.ps1 2>&1 | Tee-Object -FilePath verify_all.log
+# 只看结论
+Select-String -Path verify_all.log -Pattern "^(OK:|FAILED|VERIFY ALL|SKIPPED)"
+
+# 3. 打包（JDK 25）
 $env:JAVA_HOME = 'D:\IntelliJ IDEA 2025.2.5\jbr'
 powershell -File scripts/build_plugin.ps1
 
-# 3. 自检
+# 4. 自检
 core\dist\agent-core.exe --version
+core\dist\agent-core.exe --native-info
 
-# 4. 上传
+# 5. 上传（先 -DryRun，再真传）
+powershell -File scripts/upload_plugin_local.ps1 -TokenFile "$env:USERPROFILE\.jb-marketplace-token" -DryRun
 powershell -File scripts/upload_plugin_local.ps1 -TokenFile "$env:USERPROFILE\.jb-marketplace-token"
 
-# 5. 提交代码（bump_version.ps1 改过的 5 个文件）
-git add pom.xml CHANGELOG.md README.md USER_GUIDE.md src/main/resources/META-INF/plugin.xml
-git commit -m "build: 版本号收口 3.3.2"
+# 6. 提交代码（按本次改动列出实际文件；不要 git add -A，工作区里有临时/无关文件）
+git add pom.xml CHANGELOG.md README.md USER_GUIDE.md COMPATIBILITY.md PRIVACY.md src core vscode scripts
+git commit -F .commit-msg.txt
+git push origin develop
 ```
 
 审核通过前请勿删除 `target` 下的 zip；回滚时把 Marketplace 上的版本设回上一个已发布版本。
