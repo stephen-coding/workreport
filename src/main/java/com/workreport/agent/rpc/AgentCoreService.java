@@ -1,14 +1,24 @@
 package com.workreport.agent.rpc;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.intellij.DynamicBundle;
+import com.intellij.notification.Notification;
+import com.intellij.notification.NotificationAction;
+import com.intellij.notification.NotificationGroupManager;
+import com.intellij.notification.NotificationType;
 import com.intellij.openapi.Disposable;
+import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.components.Service;
 import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.project.Project;
+import com.workreport.agent.AgentBundle;
+import com.workreport.agent.tools.ExecutionJournal;
 import com.workreport.agent.tools.ToolDispatcher;
+import com.workreport.agent.trust.WorkspaceTrust;
+import com.workreport.agent.workspace.WorkspaceMonitor;
 import com.workreport.agent.changes.ChangeReview;
 import com.workreport.agent.changes.ChangeSummary;
 import com.workreport.agent.changes.ChangeSync;
@@ -39,10 +49,23 @@ import java.util.function.Consumer;
 public final class AgentCoreService implements Disposable {
 
     private static final Logger LOG = Logger.getInstance(AgentCoreService.class);
+    private static final com.google.gson.Gson GSON = new com.google.gson.Gson();
+
+    // Capabilities this Shell implements. Advertised in ide/hello so a Core can
+    // gate the corresponding behaviour instead of guessing from a version.
+    // 本 Shell 实现的能力。在 ide/hello 里声明，Core 据此开启对应行为，而不是猜版本号。
+    public static final String TRUST_CAPABILITY = "workspace-trust-v1";
+    public static final String NAVIGATION_CAPABILITY = "code-navigation-v1";
+    public static final String VERIFICATION_CAPABILITY = "verification-evidence-v1";
 
     private final Project project;
     private final Object lock = new Object();
     private final ToolDispatcher toolDispatcher;
+    // Durable record of command attempts; survives a Core restart and is what
+    // //runtime/reconcile// compares the Core's intents against.
+    // 命令尝试的持久记录：Core 重启后仍在，runtime/reconcile 用它比对 Core 的意图。
+    private final ExecutionJournal journal;
+    private final WorkspaceTrust trust;
     private final Map<JsonRpcConnection, ChangeSync> reviewSyncs = new ConcurrentHashMap<>();
 
     private CoreProcess coreProcess;
@@ -56,8 +79,14 @@ public final class AgentCoreService implements Disposable {
 
     public AgentCoreService(Project project) {
         this.project = project;
-        this.toolDispatcher = new ToolDispatcher(project, dataDir());
+        this.journal = new ExecutionJournal(dataDir());
+        this.trust = WorkspaceTrust.getInstance(project);
+        this.toolDispatcher = new ToolDispatcher(project, dataDir(), journal);
         this.toolDispatcher.setReviewSync((session, owner) -> refreshReview(owner, session));
+        // Start watching now: a file edited while no Core is running still has to
+        // make the next index refresh honest about being out of date.
+        // 现在就开始监听：没有 Core 进程时的文件修改，也要让下次索引刷新知道数据已陈旧。
+        WorkspaceMonitor.getInstance(project);
     }
 
     public static AgentCoreService getInstance(@NotNull Project project) {
@@ -70,6 +99,10 @@ public final class AgentCoreService implements Disposable {
 
     public @NotNull Path dataDir() {
         return Paths.get(System.getProperty("user.home"), ".agent", "data", sessionId());
+    }
+
+    public @NotNull WorkspaceTrust trust() {
+        return trust;
     }
 
     // Register the single notification sink (the chat panel); null detaches it.
@@ -137,6 +170,10 @@ public final class AgentCoreService implements Disposable {
                 dispatch(owner, event);
             });
             sendIdeHello(connection);
+            // Trust before any work: the Core refuses to start a task in a
+            // restricted workspace, and it must know the host's answer first.
+            // 先交信任结论再开工：受限工作区里 Core 拒绝启动任务。
+            sendTrust(connection);
             pushSettings(connection);
             connection.start();
             return connection;
@@ -155,6 +192,68 @@ public final class AgentCoreService implements Disposable {
             }
             coreProcess = null;
         }
+    }
+
+    // Tell the Core what the host decided about this workspace, including the
+    // epoch so an older frame cannot revive a revoked one.
+    // 把宿主对本工作区的信任结论交给 Core：带上 epoch，旧帧因此无法复活已撤销的授权。
+    public void sendTrust(@NotNull JsonRpcConnection conn) {
+        try {
+            conn.notify("workspace/trust", trust.payload());
+        } catch (RuntimeException error) {
+            LOG.warn("工作区信任下发失败", error);
+        }
+    }
+
+    // Re-publish the trust decision and, when it became restricted, drop the
+    // process so no half-configured Core keeps working against it.
+    // 重新发布信任结论；一旦变为受限，就丢掉当前进程，避免旧进程带着旧授权继续工作。
+    public @NotNull Map<String, Object> applyTrust(@NotNull String state) {
+        Map<String, Object> payload = trust.setState(state);
+        JsonRpcConnection current = connectionOrNull();
+        if (current != null) {
+            sendTrust(current);
+        }
+        dispatchTrustState(payload);
+        return payload;
+    }
+
+    private void dispatchTrustState(Map<String, Object> payload) {
+        JsonObject event = new JsonObject();
+        event.addProperty("method", "workspace/trustState");
+        JsonObject params = new JsonObject();
+        params.add("trust", GSON.toJsonTree(payload));
+        event.add("params", params);
+        Consumer<JsonObject> handler = messageHandler;
+        if (handler != null) {
+            try {
+                handler.accept(event);
+            } catch (RuntimeException error) {
+                LOG.warn("trust state listener failed", error);
+            }
+        }
+    }
+
+    // Ask the user to trust this project. The card explains what becomes
+    // possible and what stays blocked, so consent is informed rather than a
+    // silent default.
+    // 请用户决定是否信任本项目；卡片说清楚信任后会放开什么、什么仍然受限。
+    public void requestTrust() {
+        ApplicationManager.getApplication().invokeLater(() -> {
+            String root = trust.root();
+            StringBuilder body = new StringBuilder();
+            body.append(AgentBundle.message("trust.request.body", root));
+            Notification notification = NotificationGroupManager.getInstance()
+                    .getNotificationGroup("WorkReport")
+                    .createNotification(AgentBundle.message("trust.request.title"), body.toString(),
+                            NotificationType.WARNING);
+            notification.addAction(NotificationAction.createSimple(
+                    AgentBundle.message("trust.request.grant"), () -> {
+                        applyTrust(WorkspaceTrust.TRUSTED);
+                        notification.expire();
+                    }));
+            notification.notify(project);
+        });
     }
 
     public void pushSettings() {
@@ -203,6 +302,17 @@ public final class AgentCoreService implements Disposable {
         // Empty allowlist means "use the Core's built-in defaults".
         // 白名单留空时下空数组，Core 会回退到内置默认值。
         settings.put("command_allowlist", splitAllowlist(state.commandAllowlist));
+        // 3.7 knobs: verification mode, root token budget and indexing limits.
+        // They are pushed rather than read by the Core so both shells configure
+        // one implementation identically.
+        // 3.7 开关：验证模式、根任务 token 预算与索引上限；由 Shell 下发，两端行为一致。
+        settings.put("verification_mode", state.verificationMode);
+        settings.put("root_token_budget", state.rootTokenBudget);
+        settings.put("index_max_files", state.indexMaxFiles);
+        Object profiles = parseVerificationProfiles(state.verificationProfilesJson);
+        if (profiles != null) {
+            settings.put("verification_profiles", profiles);
+        }
         String apiKey = ModelProfiles.apiKey(profile.name);
         if (apiKey != null && !apiKey.isEmpty()) {
             settings.put("api_key", apiKey);
@@ -307,7 +417,14 @@ public final class AgentCoreService implements Disposable {
         String method = message.has("method") ? message.get("method").getAsString() : "";
         JsonObject params = message.has("params") && message.get("params").isJsonObject()
                 ? message.getAsJsonObject("params") : new JsonObject();
-        if ("core/hello".equals(method)) { refreshReview(owner, sessionId()); }
+        if ("core/hello".equals(method)) {
+            // Startup order: trust, then ledger and runtime reconciliation, then
+            // ordinary work. A new Core process knows nothing about this host.
+            // 启动顺序：先交信任，再核对账本与运行时记录，最后才是正常工作。
+            sendTrust(owner);
+            refreshReview(owner, sessionId());
+            reconcileExecutions(owner);
+        }
         if ("tool/invoke".equals(method)) {
             toolDispatcher.onToolInvoke(params, owner);
             return;
@@ -337,8 +454,80 @@ public final class AgentCoreService implements Disposable {
         // back to one diff confirmation per write instead of one card per phase.
         // 本 Shell 能渲染的可选通知；列出 "ask-user" 后 Core 才会发提问。
         // "team" 决定预审卡：不声明时 Core 退化为每次写入单独确认，而不是每阶段一张卡。
-        hello.put("capabilities", List.of("ask-user", "team", "tool-lifecycle-v2", ChangeSummary.CAPABILITY));
+        hello.put("capabilities", List.of("ask-user", "team", "tool-lifecycle-v2", ChangeSummary.CAPABILITY,
+                TRUST_CAPABILITY, NAVIGATION_CAPABILITY, VERIFICATION_CAPABILITY));
         conn.notify("ide/hello", hello);
+    }
+
+    // Report every durable command attempt in pages of the contract's size. The
+    // Core merges them with its own intents: a terminal record is imported, a
+    // bare intent stays unknown, and nothing is ever replayed.
+    // 按契约的页大小上报所有持久命令尝试；Core 与之合并：有终态就导入，
+    // 只有意图则保持未知，任何情况都不重放。
+    private void reconcileExecutions(@NotNull JsonRpcConnection owner) {
+        List<ExecutionJournal.Entry> entries;
+        try {
+            entries = journal.recent(0);
+        } catch (RuntimeException error) {
+            LOG.warn("执行日志读取失败，跳过运行时核对", error);
+            return;
+        }
+        String snapshotId = java.util.UUID.randomUUID().toString();
+        int pageSize = 100;
+        int pages = Math.max(1, (entries.size() + pageSize - 1) / pageSize);
+        for (int page = 0; page < pages; page++) {
+            Map<String, Object> params = new HashMap<>();
+            params.put("snapshotId", snapshotId);
+            params.put("page", page);
+            params.put("pages", pages);
+            params.put("complete", true);
+            List<Map<String, Object>> chunk = new ArrayList<>();
+            for (int index = page * pageSize; index < Math.min(entries.size(), (page + 1) * pageSize); index++) {
+                ExecutionJournal.Entry entry = entries.get(index);
+                Map<String, Object> item = new HashMap<>();
+                item.put("invocationId", entry.invocationId());
+                item.put("taskId", entry.taskId());
+                item.put("state", entry.state());
+                if (entry.exitCode() != null) {
+                    item.put("exitCode", entry.exitCode());
+                }
+                if (!entry.changeRefs().isEmpty()) {
+                    item.put("changeRefs", entry.changeRefs());
+                }
+                chunk.add(item);
+            }
+            params.put("entries", chunk);
+            final int currentPage = page;
+            final int totalPages = pages;
+            owner.request("runtime/reconcile", params).thenAccept(response -> {
+                if (!response.has("ok") || !response.get("ok").getAsBoolean()) {
+                    return;
+                }
+                JsonElement result = response.get("result");
+                if (currentPage == totalPages - 1 && result != null && result.isJsonObject()) {
+                    notifyReconciled(result.getAsJsonObject());
+                }
+            }).exceptionally(error -> {
+                LOG.warn("运行时核对失败；未决执行记录保持未知", error);
+                return null;
+            });
+        }
+    }
+
+    private void notifyReconciled(JsonObject result) {
+        JsonObject event = new JsonObject();
+        event.addProperty("method", "runtime/reconciled");
+        JsonObject params = new JsonObject();
+        params.add("result", result.deepCopy());
+        event.add("params", params);
+        Consumer<JsonObject> handler = messageHandler;
+        if (handler != null) {
+            try {
+                handler.accept(event);
+            } catch (RuntimeException error) {
+                LOG.warn("reconcile listener failed", error);
+            }
+        }
     }
 
     // IDE message locale (language packs), falling back to the JVM default on older builds.
@@ -368,6 +557,23 @@ public final class AgentCoreService implements Disposable {
             }
         }
         return entries;
+    }
+
+    // Parse the verification profiles typed in the settings page (JSON array).
+    // 解析设置页填写的验证档案（JSON 数组）。
+    private static Object parseVerificationProfiles(String json) {
+        if (json == null || json.isBlank()) {
+            return null;
+        }
+        try {
+            JsonElement element = JsonParser.parseString(json);
+            if (element.isJsonArray()) {
+                return element;
+            }
+        } catch (RuntimeException e) {
+            LOG.warn("ignored invalid verification profile JSON", e);
+        }
+        return null;
     }
 
     // Parse the MCP server JSON typed in the settings page (array or name map).

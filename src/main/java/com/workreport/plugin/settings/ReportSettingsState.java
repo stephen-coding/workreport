@@ -109,6 +109,29 @@ public final class ReportSettingsState implements PersistentStateComponent<Repor
     // 免确认的命令前缀（每行一个）；留空使用 Core 内置白名单。
     public String commandAllowlist = "";
 
+    // Verification workflow: suggest asks for authorisation per check, run_approved
+    // runs only profiles the user approved, off leaves everything unverified.
+    // 验证流程：suggest 逐次申请授权，run_approved 只跑已批准的档案，off 不做验证。
+    public static final String VERIFY_SUGGEST = "suggest";
+    public static final String VERIFY_RUN_APPROVED = "run_approved";
+    public static final String VERIFY_OFF = "off";
+    public String verificationMode = VERIFY_SUGGEST;
+
+    // Approved checks as JSON: [{"profileId","executable","args","label"}].
+    // Only these identities can ever produce a "passed" record; a bare exit code
+    // from an unknown command is not evidence.
+    // 已满足的验证档案 JSON；只有这里的身份能产生 passed，未知命令的退出码不算证据。
+    public String verificationProfilesJson = "";
+
+    // Root task token budget (input + output). Warning at 80%, hard stop at 100%.
+    // 根任务 token 预算（输入+输出）：80% 警告，100% 停止调度新的模型调用。
+    public int rootTokenBudget = 100000;
+
+    // Upper bound of files the semantic index will consider per project.
+    // Partial coverage is reported instead of silently indexing everything.
+    // 语义索引每项目最多考虑的文件数；超出时如实报告部分覆盖。
+    public int indexMaxFiles = 50000;
+
     public static ReportSettingsState getInstance() {
         return ApplicationManager.getApplication().getService(ReportSettingsState.class);
     }
@@ -152,6 +175,11 @@ public final class ReportSettingsState implements PersistentStateComponent<Repor
         this.temperature = state.temperature > 0 ? state.temperature : 0.2;
         this.maxTokens = state.maxTokens > 0 ? state.maxTokens : 4096;
         this.commandAllowlist = state.commandAllowlist != null ? state.commandAllowlist : "";
+        this.verificationMode = normalizeVerificationMode(state.verificationMode);
+        this.verificationProfilesJson = state.verificationProfilesJson != null
+                ? state.verificationProfilesJson : "";
+        this.rootTokenBudget = state.rootTokenBudget > 0 ? state.rootTokenBudget : 100000;
+        this.indexMaxFiles = state.indexMaxFiles > 0 ? state.indexMaxFiles : 50000;
     }
 
     public boolean isAfterApply() {
@@ -168,6 +196,18 @@ public final class ReportSettingsState implements PersistentStateComponent<Repor
             return LANGUAGE_EN;
         }
         return LANGUAGE_AUTO;
+    }
+
+    // Old XML files have no verificationMode and unknown values are not trusted.
+    // 旧配置没有 verificationMode，未知取值也不直接采信。
+    public static String normalizeVerificationMode(@Nullable String value) {
+        if (VERIFY_RUN_APPROVED.equalsIgnoreCase(value)) {
+            return VERIFY_RUN_APPROVED;
+        }
+        if (VERIFY_OFF.equalsIgnoreCase(value)) {
+            return VERIFY_OFF;
+        }
+        return VERIFY_SUGGEST;
     }
 
     // Reset privacy confirmation when API endpoint changes (require re-confirmation)

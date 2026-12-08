@@ -50,22 +50,24 @@ public final class ToolDispatcher {
     public boolean isReviewSupported() { return reviewSupported; }
     public boolean hasPending(String sessionId) { return executions.hasPending(sessionId); }
     private static final Set<String> READ_ONLY = Set.of("read_file", "list_dir", "search_code",
-            "git_log", "git_diff", "diagnostics");
+            "git_log", "git_diff", "diagnostics", "code_navigation");
     private final FileTools fileTools;
     private final SearchTools searchTools;
     private final GitTools gitTools;
     private final EditTools editTools;
     private final CommandTools commandTools;
     private final DiagnosticsTools diagnosticsTools;
+    private final NavigationTools navigationTools;
 
-    public ToolDispatcher(Project project, java.nio.file.Path dataDir) {
+    public ToolDispatcher(Project project, java.nio.file.Path dataDir, ExecutionJournal journal) {
         this.fileTools = new FileTools(project);
         this.searchTools = new SearchTools(project, fileTools);
         this.gitTools = new GitTools(project);
         this.editTools = new EditTools(project, fileTools, dataDir);
         this.fileTools.setEditTools(editTools);
-        this.commandTools = new CommandTools(project, fileTools);
+        this.commandTools = new CommandTools(project, fileTools, journal);
         this.diagnosticsTools = new DiagnosticsTools(project, fileTools);
+        this.navigationTools = new NavigationTools(project, fileTools);
     }
 
     public void onToolInvoke(JsonObject params, JsonRpcConnection connection) {
@@ -127,11 +129,16 @@ public final class ToolDispatcher {
                 }, invocationId.isEmpty() ? java.util.UUID.randomUUID().toString() : invocationId,
                 toolCallId.isEmpty() ? key : toolCallId, requestFingerprint);
         JsonObject frozenArgs = args.deepCopy();
+        // The Core's normalized command decision travels next to the model's own
+        // arguments; it is what the policy approved, so it wins.
+        // Core 归一化后的命令决定与模型原始参数并列下发；被批准的是前者，因此以它为准。
+        JsonObject execution = params.has("execution") && params.get("execution").isJsonObject()
+                ? params.getAsJsonObject("execution").deepCopy() : null;
         executions.submit(connection, requestFingerprint, context, READ_ONLY.contains(toolName), () -> {
             if ("deny".equals(permission)) {
                 return ToolResult.fail("PERMISSION_DENIED", "not_executed", "操作被权限策略拒绝。");
             }
-            return dispatch(toolName, frozenArgs, needsApproval);
+            return dispatch(toolName, frozenArgs, execution, needsApproval);
         }).thenAccept(outcome -> {
             ToolResult result = outcome.result();
             Map<String, Object> payload = new HashMap<>(identity);
@@ -141,6 +148,12 @@ public final class ToolDispatcher {
             payload.put("state", outcome.state());
             payload.put("errorCode", outcome.errorCode());
             payload.put("changeRefs", outcome.changeRefs());
+            // Structured check facts only exist when the host observed the run;
+            // prose never travels in this field.
+            // 结构化检查事实只在宿主观测到运行时才存在；这个字段不携带叙述性描述。
+            if (result.verification() != null) {
+                payload.put("verification", result.verification());
+            }
             send(connection, "tool/result", payload);
             if (WRITE_TOOLS.contains(toolName) && !text(params, "sessionId").isEmpty()) {
                 reviewSync.accept(context.sessionId, connection);
@@ -264,7 +277,8 @@ public final class ToolDispatcher {
                 && !("after_apply".equals(editReviewMode) && reviewSupported);
     }
 
-    private ToolResult dispatch(String toolName, JsonObject args, boolean needsApproval) {
+    private ToolResult dispatch(String toolName, JsonObject args, JsonObject execution,
+                                boolean needsApproval) {
         switch (toolName) {
             case "read_file":
                 return fileTools.readFile(args);
@@ -272,6 +286,8 @@ public final class ToolDispatcher {
                 return fileTools.listDir(args);
             case "search_code":
                 return searchTools.searchCode(args);
+            case "code_navigation":
+                return navigationTools.navigate(args);
             case "git_log":
                 return gitTools.log(args);
             case "git_diff":
@@ -285,7 +301,7 @@ public final class ToolDispatcher {
             case "revert_file":
                 return editTools.revertFile(args);
             case "run_command":
-                return commandTools.runCommand(args, needsApproval);
+                return commandTools.runCommand(args, execution, needsApproval);
             case "diagnostics":
                 return diagnosticsTools.diagnostics(args);
             default:

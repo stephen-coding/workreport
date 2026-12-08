@@ -853,6 +853,7 @@ public final class ChatSessionPanel extends JPanel {
                 String code = error.has("code") ? error.get("code").getAsString() : "UNKNOWN";
                 String text = error.has("message") ? error.get("message").getAsString() : "";
                 transcript.addErrorMessage(AgentBundle.message("ui.error.code", code) + " " + text);
+                offerTrust(code);
                 finishTask();
                 setStatus(AgentBundle.message("status.error"));
                 break;
@@ -1244,8 +1245,20 @@ public final class ChatSessionPanel extends JPanel {
         String text = error.has("message") ? error.get("message").getAsString()
                 : AgentBundle.message("ui.requestFailed");
         transcript.addErrorMessage(AgentBundle.message("ui.error.prefix") + " " + text);
+        offerTrust(error.has("code") ? error.get("code").getAsString() : "");
         finishTask();
         setStatus(AgentBundle.message("status.error"));
+    }
+
+    // The workspace is restricted, so nothing that runs code or reads project assets is allowed.
+    // Trust is a project-level decision, and the settings page cannot make it, so the offer shows up
+    // right where the failure happened instead of pointing the user at a page that cannot help.
+    // 工作区受限时执行与项目资产读取都被禁止。信任是项目级决定，设置页做不了，
+    // 因此在失败发生的位置给出入口，而不是把用户指向一个帮不上忙的设置页。
+    private void offerTrust(String code) {
+        if ("TRUST_REQUIRED".equals(code)) {
+            coreService.requestTrust();
+        }
     }
 
     private void finishTask() {

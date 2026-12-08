@@ -2,7 +2,7 @@
 <idea-plugin>
     <id>com.workreport.ai-assistant</id>
     <name>Agent Coding Assistant</name>
-    <version>3.4.0</version>
+    <version>3.7.0</version>
     <vendor url="https://github.com/stephen-coding/workreport">WeeklyReport</vendor>
     <description><![CDATA[
         AI coding agent for IntelliJ-based IDEs. Chat with a language-agnostic agent core
@@ -37,6 +37,46 @@
     <resource-bundle>messages.AgentBundle</resource-bundle>
 
     <change-notes><![CDATA[
+<h3>3.7.0</h3>
+<ul>
+  <li>Workspace trust comes first: a restricted workspace launches no process, reads no project
+      asset, builds no index and starts no MCP server. Both shells report the trust state plus a
+      monotonic epoch on every hello, and an older epoch can no longer act.</li>
+  <li>Structured command authorization: the Core decides argv vs shell, the executable identity and
+      a canonical working directory inside the project, and approvals are one-shot grants bound to
+      the request hash. Only structured read-only argv runs automatically, and only in a trusted
+      workspace; shell strings are always confirmed again and the legacy allow-list is now a hint
+      on the confirmation card rather than automatic authority.</li>
+  <li>Durable execution records on both shells: an intent is written before the process exists and a
+      terminal record after it ends. Attempts without a terminal record are reported as
+      <code>unknown</code> and are never replayed.</li>
+  <li>Explicit terminal outcomes: succeeded / failed / cancelled / not_executed / unknown. A killed
+      process is no longer reported as a success, and a missing exit code stays missing.</li>
+  <li>Verification evidence: only user-approved profiles can produce records. Exit code 0 is not
+      "tests passed", unsaved buffers downgrade a pass to inconclusive, and any source edit makes
+      earlier passing records stale.</li>
+  <li>Bounded cost: a root-level token budget (default 100,000) is reserved before a tool call is
+      dispatched, so parallel children cannot overdraw it; indexing is capped by
+      <code>indexMaxFiles</code>.</li>
+  <li>Code navigation (<code>code_navigation</code>) answers within 2 seconds and 200 items with an
+      explicit <code>ok|unsupported|indexing|timeout|error</code> status, and works without the Java
+      plugin installed.</li>
+  <li>Protocol stays 1.0 with new optional capabilities: <code>workspace-trust-v1</code>,
+      <code>execution-recovery-v1</code>, <code>command-policy-v1</code>,
+      <code>verification-evidence-v1</code>, <code>root-budget-v1</code>,
+      <code>code-navigation-v1</code>, <code>index-policy-v1</code>, <code>task-outcomes-v1</code>.</li>
+</ul>
+<p>中文说明：先谈信任再谈执行——受限工作区不启动进程、不读项目资产、不建索引、不起 MCP，两端每次
+握手都上报信任状态与单调递增的 epoch，旧 epoch 不再具备授权。命令改由 Core 决定形态（argv / shell）、
+可执行身份与项目内规范化工作目录，授权是一次性授权并绑定请求哈希；只有受信任工作区里的结构化只读
+argv 会自动执行，shell 字符串一律重新确认，旧的白名单前缀降级为确认卡上的提示。两端都
+在进程存在之前写意图、结束后写终态，只有意图没有终态的尝试上报 <code>unknown</code> 且绝不重放；
+终态明确区分成功 / 失败 / 取消 / 未执行 / 未知，被杀掉的进程不再显示为成功。验证证据只来自用户批准的
+档案：退出码 0 不等于测试通过，存在未保存改动降级为「不确定」，源码一改旧的通过记录即失效。新增根级
+token 预算（默认 100000，派发前预留）与索引文件上限。<code>code_navigation</code> 2 秒内返回、最多 200 条，
+明确报告 <code>ok|unsupported|indexing|timeout|error</code>，且不依赖 Java 插件。协议仍为 1.0，
+新增能力可选协商，两端可各自升级。</p>
+
 <h3>3.4.0</h3>
 <ul>
   <li>Edit review: writes land first and show up in a "Pending changes" panel with Diff / Keep /
@@ -247,6 +287,12 @@
         <!-- 插件设置的持久化状态服务 -->
         <applicationService
                 serviceImplementation="com.workreport.plugin.settings.ReportSettingsState"/>
+
+        <!-- Consent card for trusting a workspace; a balloon keeps it out of the chat flow -->
+        <!-- 工作区信任的同意卡片；用气泡通报，不打断对话流程 -->
+        <notificationGroup id="WorkReport"
+                           displayType="BALLOON"
+                           key="notificationGroup.trust"/>
     </extensions>
 
     <!-- Tools menu: jump straight to the model settings page -->

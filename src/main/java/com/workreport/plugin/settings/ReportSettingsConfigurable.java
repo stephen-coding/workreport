@@ -75,6 +75,10 @@ public final class ReportSettingsConfigurable implements Configurable {
     private JComboBox<String> editModeBox;
     private JComboBox<String> languageBox;
     private JBTextArea commandAllowlistField;
+    private JComboBox<String> verificationModeBox;
+    private JBTextField rootTokenBudgetField;
+    private JBTextField indexMaxFilesField;
+    private JBTextArea verificationProfilesField;
 
     // Profiles whose API key is already in the credential store (drives the field placeholder).
     // 已经在凭据库里有 Key 的模型（决定字段占位文字）。
@@ -114,6 +118,7 @@ public final class ReportSettingsConfigurable implements Configurable {
         addCard(gitCard());
         addCard(mcpCard());
         addCard(allowlistCard());
+        addCard(reliabilityCard());
         addCard(coreCard());
 
         JPanel holder = new CardColumn();
@@ -281,6 +286,25 @@ public final class ReportSettingsConfigurable implements Configurable {
         return card;
     }
 
+    // 3.7 knobs: what counts as verification, how much a task may spend, and how
+    // much of the project the index may read. All three are pushed to the Core,
+    // so the VS Code shell offers the same three fields.
+    // 3.7 开关：什么算验证、单个任务能花多少、索引能读多少；三项都下发给 Core，
+    // VS Code 侧提供同样的字段。
+    private SettingsCard reliabilityCard() {
+        SettingsCard card = new SettingsCard(text("settings.reliability.title"),
+                text("settings.reliability.caption"));
+        card.row(text("settings.verificationMode"), natural(verificationModeBox));
+        card.note(hint(text("settings.verificationModeTip")));
+        card.pair(text("settings.rootTokenBudget"), rootTokenBudgetField,
+                text("settings.indexMaxFiles"), indexMaxFilesField);
+        card.note(hint(text("settings.rootTokenBudgetTip")));
+        card.row(text("settings.verificationProfiles"),
+                scrollFor(verificationProfilesField, JBUI.scale(84)));
+        card.note(hint(text("settings.verificationProfilesTip")));
+        return card;
+    }
+
     private SettingsCard coreCard() {
         SettingsCard card = new SettingsCard(text("settings.core.title"), text("settings.core.caption"));
         card.row(text("settings.coreExe"), coreExeField);
@@ -437,6 +461,20 @@ public final class ReportSettingsConfigurable implements Configurable {
         commandAllowlistField.setLineWrap(true);
         commandAllowlistField.getEmptyText().setText(text("settings.allowlistHint"));
         commandAllowlistField.setToolTipText(text("settings.allowlistTip"));
+
+        // Index 0 = suggest, 1 = run_approved, 2 = off; selectedVerificationMode() maps them.
+        // 索引 0/1/2 分别对应 suggest、run_approved、off，由 selectedVerificationMode() 映射。
+        verificationModeBox = new JComboBox<>(new String[] {
+                text("settings.verificationMode.suggest"),
+                text("settings.verificationMode.runApproved"),
+                text("settings.verificationMode.off")});
+        verificationModeBox.setToolTipText(text("settings.verificationModeTip"));
+        rootTokenBudgetField = numberField("100000", text("settings.rootTokenBudgetTip"));
+        indexMaxFilesField = numberField("50000", text("settings.indexMaxFilesTip"));
+        verificationProfilesField = new JBTextArea(3, 60);
+        verificationProfilesField.setLineWrap(true);
+        verificationProfilesField.getEmptyText().setText(text("settings.verificationProfilesHint"));
+        verificationProfilesField.setToolTipText(text("settings.verificationProfilesTip"));
     }
 
     private static JBTextField numberField(String placeholder, String tip) {
@@ -666,7 +704,11 @@ public final class ReportSettingsConfigurable implements Configurable {
                 || !maxTokensField.getText().trim().equals(String.valueOf(state.maxTokens))
                 || selectedEditMode() != state.isAfterApply()
                 || !selectedLanguage().equals(state.responseLanguage)
-                || !commandAllowlistField.getText().trim().equals(state.commandAllowlist);
+                || !commandAllowlistField.getText().trim().equals(state.commandAllowlist)
+                || !selectedVerificationMode().equals(state.verificationMode)
+                || !verificationProfilesField.getText().trim().equals(state.verificationProfilesJson)
+                || !rootTokenBudgetField.getText().trim().equals(String.valueOf(state.rootTokenBudget))
+                || !indexMaxFilesField.getText().trim().equals(String.valueOf(state.indexMaxFiles));
     }
 
     @Override
@@ -735,6 +777,12 @@ public final class ReportSettingsConfigurable implements Configurable {
                 ? ReportSettingsState.AFTER_APPLY : ReportSettingsState.BEFORE_APPLY;
         state.responseLanguage = selectedLanguage();
         state.commandAllowlist = commandAllowlistField.getText().trim();
+        state.verificationMode = selectedVerificationMode();
+        state.verificationProfilesJson = verificationProfilesField.getText().trim();
+        state.rootTokenBudget = parseIntField(rootTokenBudgetField, 100000, 1000, 10000000,
+                text("settings.rootTokenBudget"));
+        state.indexMaxFiles = parseIntField(indexMaxFilesField, 50000, 100, 1000000,
+                text("settings.indexMaxFiles"));
         state.embeddingModel = embeddingModelField.getText().trim().isEmpty()
                 ? "nomic-embed-text" : embeddingModelField.getText().trim();
     }
@@ -791,6 +839,36 @@ public final class ReportSettingsConfigurable implements Configurable {
         editModeBox.setSelectedIndex(state.isAfterApply() ? 0 : 1);
         languageBox.setSelectedIndex(languageIndex(state.responseLanguage));
         commandAllowlistField.setText(state.commandAllowlist);
+        verificationModeBox.setSelectedIndex(verificationModeIndex(state.verificationMode));
+        verificationProfilesField.setText(state.verificationProfilesJson);
+        rootTokenBudgetField.setText(String.valueOf(state.rootTokenBudget));
+        indexMaxFilesField.setText(String.valueOf(state.indexMaxFiles));
+    }
+
+    // Index 0 = suggest, 1 = run_approved, 2 = off; an unexpected index stays suggest.
+    // 索引 0/1/2 对应 suggest、run_approved、off；意外下标一律回落 suggest。
+    private String selectedVerificationMode() {
+        if (verificationModeBox == null) {
+            return ReportSettingsState.VERIFY_SUGGEST;
+        }
+        switch (verificationModeBox.getSelectedIndex()) {
+            case 1:
+                return ReportSettingsState.VERIFY_RUN_APPROVED;
+            case 2:
+                return ReportSettingsState.VERIFY_OFF;
+            default:
+                return ReportSettingsState.VERIFY_SUGGEST;
+        }
+    }
+
+    private static int verificationModeIndex(String mode) {
+        if (ReportSettingsState.VERIFY_RUN_APPROVED.equals(mode)) {
+            return 1;
+        }
+        if (ReportSettingsState.VERIFY_OFF.equals(mode)) {
+            return 2;
+        }
+        return 0;
     }
 
     // Index 0 is after_apply; anything else falls back to the opt-in preview mode.
