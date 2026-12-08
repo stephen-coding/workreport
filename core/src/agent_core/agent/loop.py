@@ -15,9 +15,10 @@ from agent_core.agent.permissions import PermissionTracker
 from agent_core.agent.scheduler import ToolScheduler
 from agent_core.agent.session import Session
 from agent_core.agent.status import TurnStats
+from agent_core.agent.task_state import StopReason, outcome_for
 from agent_core.agent.todos import TODO_TOOL
 from agent_core.llm.base import ChatResult, TokenCallback
-from agent_core.llm.context import budget_for, trim_history
+from agent_core.llm.context import ContextOverflow, plan_request
 from agent_core.protocol import ChatConfig, Message, Role, ToolCall, ToolResult
 from agent_core.tools.registry import ToolRegistry
 
@@ -39,6 +40,9 @@ SYSTEM_PROMPT = (
 ToolStartCallback = Callable[[ToolCall], Awaitable[None]]
 ToolEndCallback = Callable[[ToolCall, ToolResult], Awaitable[None]]
 NoticeCallback = Callable[[str], Awaitable[None]]
+# One progress frame per model round, forwarded to the Shell as ``chat/state``.
+# 每轮模型请求后向 Shell 推送一帧进度。
+RoundCallback = Callable[[dict], Awaitable[None]]
 
 # Language policy: an explicit setting wins; "auto" follows the user's own wording and falls
 # back to the shell's locale. Code, commands, paths, JSON keys and raw errors are never
@@ -133,6 +137,7 @@ async def run_chat(
     skill_instruction: Optional[str] = None,
     base_prompt: Optional[str] = None,
     subagent_catalog: Optional[str] = None,
+    on_round: Optional[RoundCallback] = None,
 ) -> ChatResult:
     session.append(Message(role=Role.USER, content=user_input))
     tools = registry.defs() if registry is not None else None
@@ -170,26 +175,48 @@ async def run_chat(
             trace.count("rounds")
         review = review_context(session.review_summary or current_execution.get().review_summary)
         prompt = system_prompt + ("\n\n" + review if review else "")
-        messages = [Message(role=Role.SYSTEM, content=prompt)] + session.messages
-        messages = trim_history(messages, budget_for(config.context_window))
+        # The status bar repeats the checklist: the model then sees what is still open and
+        # how long it has been since the last todo_write, which keeps the list live.
+        # 状态栏重复清单与“多少轮未回写”，这才是让清单活在进程里的驱动。
+        stale_rounds = (round_index + 1 - todo_round) if session.todos else 0
+        status = stats.render(max_iterations, todos=session.todos,
+                              todo_inherited=round_index == 0,
+                              stale_rounds=stale_rounds)
+        working_set = getattr(session, "working_set", None)
+        # One planner owns the whole request: instructions, schemas, status, history and
+        # the pinned working set. Trimming first and appending the status afterwards let
+        # the status push the request back over the window it had just been trimmed for,
+        # and nothing reserved the reply or counted the rendered tool schemas.
+        # 统一预算：指令、工具定义、状态栏、历史与工作集一起算；旧实现先裁剪再追加状态栏，
+        # 状态栏能把刚裁剪好的请求顶出窗口，也没人给回复预留额度。
+        try:
+            plan = plan_request(
+                prompt,
+                session.messages,
+                tools=tools,
+                context_window=config.context_window,
+                max_tokens=config.max_tokens,
+                status=status,
+                pinned=working_set.render() if working_set is not None else "",
+            )
+        except ContextOverflow as exc:
+            LOGGER.warning("context overflow on round %d: %s", round_index + 1, exc)
+            diagnostics.emit("llm_stop", reason="context-overflow", round=round_index + 1,
+                             required=exc.required, available=exc.available)
+            stop_text = ("本轮请求超出模型上下文窗口（需要约 %d tokens，可用 %d），"
+                         "已停止且未发送任何请求。请清理上下文、调高窗口或调小 max_tokens 后重试。"
+                         % (exc.required, exc.available))
+            session.append(Message(role=Role.ASSISTANT, content=stop_text))
+            return ChatResult(content=stop_text, usage_total=_usage_snapshot(usage_total),
+                              stop_reason=StopReason.CONTEXT_EXHAUSTED,
+                              outcome=outcome_for(StopReason.CONTEXT_EXHAUSTED,
+                                                  produced_answer=round_index > 0))
+        messages = plan.messages
         if not any(m.role == Role.USER for m in messages):
             # vLLM answers 400 "No user query found in messages." when no user role
             # survives; re-anchor the current input instead of losing the turn.
             # 兜底：裁剪后如果一条 user 都没有，就把本轮输入补回去，避免 vLLM 直接 400。
             messages.append(Message(role=Role.USER, content=user_input))
-        # The status bar is appended after trimming, so it is never the thing that
-        # gets dropped, and it only touches the tail of the prefix.
-        # 状态栏在裁剪之后追加：既不会被裁掉，也只改动前缀末尾。
-        #
-        # It also repeats the checklist: the model then sees what is still open and how
-        # long it has been since the last todo_write, which is what keeps the list live.
-        # 状态栏同时重复清单与“多少轮未回写”，这才是让清单活在进程里的驱动。
-        stale_rounds = (round_index + 1 - todo_round) if session.todos else 0
-        status = stats.render(max_iterations, todos=session.todos,
-                              todo_inherited=round_index == 0,
-                              stale_rounds=stale_rounds)
-        if status:
-            messages.append(Message(role=Role.USER, content=status))
         started = time.monotonic()
         try:
             with activity():
@@ -226,11 +253,30 @@ async def run_chat(
         diagnostics.emit("llm_round", round=round_index + 1, elapsedMs=llm_ms,
                          toolCalls=len(result.tool_calls), model=config.model,
                          usage=result.usage)
+        if on_round is not None:
+            # ``chat/state`` keeps the Shell's recovery view current without waiting for
+            # the terminal frame; the plan payload says what the budget dropped.
+            # 进度帧：预算丢弃了什么也在其中，恢复视图无需等终态帧。
+            try:
+                await on_round({
+                    "taskId": session.session_id,
+                    "round": round_index + 1,
+                    "maxRounds": max_iterations,
+                    "usage": result.usage,
+                    "usageTotal": _usage_snapshot(usage_total),
+                    "toolCalls": len(result.tool_calls),
+                    "context": plan.payload(),
+                })
+            except Exception:  # pragma: no cover - a broken sink must not kill the turn
+                LOGGER.debug("on_round callback failed", exc_info=True)
 
         if not result.tool_calls:
             diagnostics.emit("llm_final", round=round_index + 1)
             session.append(Message(role=Role.ASSISTANT, content=result.content))
             result.usage_total = _usage_snapshot(usage_total)
+            result.stop_reason = StopReason.NORMAL
+            result.outcome = outcome_for(StopReason.NORMAL, bool(result.content))
+            result.context = plan.payload()
             return result
 
         # One tool round: keep the assistant message with calls, then the results.
@@ -281,7 +327,10 @@ async def run_chat(
                          % (stuck[0], unknown_tools[stuck[0]]))
             session.append(Message(role=Role.ASSISTANT, content=stop_text))
             return ChatResult(content=stop_text,
-                              usage_total=_usage_snapshot(usage_total))
+                              usage_total=_usage_snapshot(usage_total),
+                              stop_reason=StopReason.UNKNOWN_TOOL_LIMIT,
+                              outcome=outcome_for(StopReason.UNKNOWN_TOOL_LIMIT),
+                              context=plan.payload())
 
         if denied_too_often:
             LOGGER.warning("stopping: tool calls kept being denied")
@@ -289,11 +338,16 @@ async def run_chat(
             stop_text = "连续多次未获得授权，已停止工具执行。请确认后重新发起请求。"
             session.append(Message(role=Role.ASSISTANT, content=stop_text))
             return ChatResult(content=stop_text,
-                              usage_total=_usage_snapshot(usage_total))
+                              usage_total=_usage_snapshot(usage_total),
+                              stop_reason=StopReason.PERMISSION_DENIED,
+                              outcome=outcome_for(StopReason.PERMISSION_DENIED),
+                              context=plan.payload())
 
     LOGGER.warning("iteration budget exhausted after %d rounds", max_iterations)
     diagnostics.emit("llm_stop", reason="max-iterations", rounds=max_iterations)
     limit_text = ("（已达到最大迭代轮次 %d，任务可能未完成，回复「继续」可接着跑。）"
                   % max_iterations)
     session.append(Message(role=Role.ASSISTANT, content=limit_text))
-    return ChatResult(content=limit_text, usage_total=_usage_snapshot(usage_total))
+    return ChatResult(content=limit_text, usage_total=_usage_snapshot(usage_total),
+                      stop_reason=StopReason.ITERATION_LIMIT,
+                      outcome=outcome_for(StopReason.ITERATION_LIMIT))

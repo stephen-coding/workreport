@@ -1,26 +1,48 @@
-"""Terminal command policy.
+"""Terminal command policy — compatibility surface over :mod:`agent.core.policy`.
 
-The Core decides, the Shell only obeys: ``run_command`` resolves to one of three
-decisions and the resulting value is what the Shell receives in
-``tool/invoke.permission``.
+Since 3.5 the decision is no longer "does this line start with an allowlisted
+prefix".  Commands are structured requests (``mode=argv`` with an executable and
+argv, or the legacy ``mode=shell`` line), and authority is bound to executable
+identity, validated flags, canonical cwd and an approval hash.  See
+:mod:`agent_core.agent.policy` for the rules.
 
-* ``auto``    — allowlisted build/test/read commands, no prompt.
-* ``confirm`` — anything else; the user approves once per execution.
-* ``deny``    — destructive or irreversible commands; refused without a prompt.
+This module keeps the old names so callers and the migration UI still work:
+
+* ``DEFAULT_ALLOWLIST`` — the historical list, now surfaced as *legacy
+  preferences* that require reapproval;
+* ``decide(command, allowlist)`` — one-line adapter returning
+  ``auto`` / ``confirm`` / ``deny``.  An allowlist entry no longer grants
+  automatic authority; it is only a hint shown on the confirmation card.
 
 Python 3.9 compatible.
 """
 
-import re
-from typing import Iterable, List, Optional
+from typing import List, Optional
 
-AUTO = "auto"
-CONFIRM = "confirm"
-DENY = "deny"
+from agent_core.agent import policy
+from agent_core.agent.policy import (
+    ARBITRARY,
+    ARGV,
+    AUTO,
+    BUILD_TEST,
+    CONFIRM,
+    DENY,
+    FORBIDDEN,
+    INSPECT,
+    SHELL,
+    CommandRequest,
+    Decision,
+    Grant,
+    GrantStore,
+    PolicyEngine,
+    canonical_cwd,
+    config_digest,
+    legacy_preferences,
+)
 
-# Commands safe to run without asking. A trailing space is optional: ``mvn`` and
-# ``mvn test`` both match, ``mvnw`` does not.
-# 免确认的构建/测试/只读命令；前缀匹配按「整词」进行（mvn 不会误吞 mvnw）。
+# The historical allowlist, kept verbatim so existing preferences can be shown
+# to the user (and reapproved explicitly) instead of silently losing meaning.
+# 历史白名单原样保留：只用于向用户展示并显式重新授权，不再代表自动权限。
 DEFAULT_ALLOWLIST: List[str] = [
     "mvn",
     "mvnw",
@@ -55,76 +77,46 @@ DEFAULT_ALLOWLIST: List[str] = [
     "java -version",
 ]
 
-# Matched as case-insensitive substrings of the whole command line, so chaining
-# (``ls && rm -rf .``) cannot sneak a destructive step past the allowlist.
-# 按整行子串匹配，链式命令中的危险片段同样会被拦下。
-DENY_PATTERNS: List[str] = [
-    "rm -rf",
-    "rm -fr",
-    "rm -r /",
-    "rm --recursive",
-    "del /f",
-    "del /s",
-    "del /q",
-    "rd /s",
-    "rmdir /s",
-    "format ",
-    "shutdown",
-    "reboot",
-    "mkfs",
-    "diskpart",
-    ":(){",
-    "git reset --hard",
-    "git push",
-    "git clean -",
-    "git branch -d",
-    "curl | sh",
-    "curl|sh",
-    "wget | sh",
-    "wget|sh",
-    "invoke-expression",
-    "iex(",
-]
-
-# Shell separators: every segment of a chain must pass the allowlist on its own.
-# 分段判断：多段命令里任一段不在白名单内，整体就需要确认。
-_SEGMENT_SPLIT = re.compile(r"&&|\|\||;|\||&|\n")
-# Piping straight into an interpreter hides the payload from the patterns above,
-# e.g. ``curl http://x | sh``; the segment after a pipe is checked by first word.
-# 管道直接接解释器时载荷不在命令行里（curl ... | sh），按管后首词拦下；
-# 用「首词 + 空白/结尾」避免把 shuf、shutdown 之类误判为 sh。
-_PIPE_INTERPRETER = re.compile(r"^(sh|bash|zsh|powershell|pwsh|iex)(\s|$)")
-
 
 def normalize(command: object) -> str:
-    """Collapse whitespace so ``git   status`` matches the ``git status`` prefix."""
+    """Collapse whitespace so ``git   status`` reads as ``git status``."""
     return " ".join(str(command or "").split())
 
 
-def _matches_prefix(segment: str, prefixes: Iterable[str]) -> bool:
-    for raw in prefixes:
-        prefix = raw.strip().lower()
-        if not prefix:
-            continue
-        if segment == prefix or segment.startswith(prefix + " "):
-            return True
-    return False
+def engine(allowlist: Optional[List[str]] = None,
+           project_root: Optional[str] = None,
+           project_id: str = "") -> PolicyEngine:
+    """Build a policy engine whose allowlist is legacy-only."""
+    entries = DEFAULT_ALLOWLIST if not allowlist else list(allowlist)
+    return PolicyEngine(project_root=project_root, project_id=project_id,
+                        grants=GrantStore(project_id), legacy_allowlist=entries)
+
+
+def decide_request(request: CommandRequest, allowlist: Optional[List[str]] = None,
+                   project_root: Optional[str] = None, trusted: bool = False,
+                   task_id: str = "", engine_override: Optional[PolicyEngine] = None) -> Decision:
+    """Full decision for a structured request (the path the server uses)."""
+    active = engine_override or engine(allowlist, project_root)
+    return active.decide(request, trusted=trusted, task_id=task_id,
+                         allow_auto=trusted)
 
 
 def decide(command: object, allowlist: Optional[List[str]] = None) -> str:
-    """Return ``auto`` / ``confirm`` / ``deny`` for one command line."""
-    text = normalize(command)
-    if not text:
-        return DENY
-    lowered = text.lower()
-    for pattern in DENY_PATTERNS:
-        if pattern in lowered:
-            return DENY
-    for piped in lowered.split("|")[1:]:
-        if _PIPE_INTERPRETER.match(piped.strip()):
-            return DENY
-    prefixes = allowlist if allowlist else DEFAULT_ALLOWLIST
-    segments = [part.strip() for part in _SEGMENT_SPLIT.split(lowered) if part.strip()]
-    if segments and all(_matches_prefix(part, prefixes) for part in segments):
-        return AUTO
-    return CONFIRM
+    """One-line adapter: ``auto`` / ``confirm`` / ``deny``.
+
+    ``auto`` is only returned for the legacy shell form when the policy itself
+    says so — which, by design, it does not for an allowlist entry.  Callers that
+    need automatic execution must use :func:`decide_request` with a trusted
+    workspace and a structured ``argv`` request.
+    """
+    request = CommandRequest(mode=SHELL, command=str(command or ""))
+    return decide_request(request, allowlist=allowlist, trusted=False).action
+
+
+__all__ = [
+    "ARBITRARY", "ARGV", "AUTO", "BUILD_TEST", "CONFIRM", "CommandRequest",
+    "DENY", "DEFAULT_ALLOWLIST", "Decision", "FORBIDDEN", "Grant", "GrantStore",
+    "INSPECT", "PolicyEngine", "SHELL", "canonical_cwd", "config_digest",
+    "decide", "decide_request", "engine", "legacy_preferences", "policy",
+    "normalize",
+]

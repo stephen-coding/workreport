@@ -39,6 +39,14 @@ class ChatResult(BaseModel):
     # Shell that has not been updated yet keeps working.
     # 一轮任务里所有模型请求的用量合计；``usage`` 保留最后一轮，旧 Shell 不受影响。
     usage_total: Optional[Dict[str, Any]] = None
+    # Explicit terminal state (3.5 §4.6). ``stop_reason`` explains why this turn
+    # stopped; ``outcome`` is the runtime dimension the UI renders. A provider
+    # finish_reason alone cannot say whether the task is usable.
+    # 显式终态：stop_reason 说明为何停下，outcome 是界面展示的运行时维度。
+    stop_reason: Optional[str] = None
+    outcome: Optional[str] = None
+    # Budget/planning facts for the last round (window, reserves, dropped material).
+    context: Optional[Dict[str, Any]] = None
 
 
 class LLMProvider(Protocol):

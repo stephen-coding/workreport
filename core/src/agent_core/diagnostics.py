@@ -23,6 +23,7 @@ import os
 import time
 from typing import Any, Dict, Optional
 
+from agent_core.security.redaction import global_redactor
 from agent_core.usage import default_log_dir
 
 LOGGER = logging.getLogger(__name__)
@@ -62,7 +63,11 @@ def trace_dir() -> str:
 
 
 def brief(value: Any, limit: int = BRIEF_LIMIT) -> str:
-    """One-line, length-capped rendering for logs (tool args, errors, goals)."""
+    """One-line, length-capped rendering for logs (tool args, errors, goals).
+
+    Free text passes through the secret redactor: an exception message can echo
+    an API key, and a goal can echo pasted source.
+    """
     if value is None:
         return ""
     if isinstance(value, str):
@@ -73,6 +78,7 @@ def brief(value: Any, limit: int = BRIEF_LIMIT) -> str:
         except (TypeError, ValueError):
             text = str(value)
     text = " ".join(text.split())
+    text = global_redactor().text(text, limit + 3)
     return text if len(text) <= limit else text[:limit] + "..."
 
 
@@ -109,6 +115,11 @@ class TaskTrace:
     def event(self, kind: str, **fields: Any) -> None:
         if self._closed:
             return
+        # Metadata only: the whitelist drops prompt excerpts, source snippets,
+        # raw tool arguments, raw command lines and merged settings values, and
+        # free text is scrubbed against registered secrets.
+        # 只记元数据：白名单外字段直接丢弃，自由文本再过一遍密钥脱敏。
+        fields = global_redactor().scrub_event(kind, dict(fields))
         record: Dict[str, Any] = {"ts": round(time.time(), 3), "kind": kind}
         if self.session_id:
             record["session"] = self.session_id

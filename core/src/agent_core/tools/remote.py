@@ -162,25 +162,64 @@ SHELL_TOOLS: List[ToolDef] = [
     ToolDef(
         name="run_command",
         description=(
-            "在项目目录执行一条 shell 命令并返回输出（默认 120 秒超时）。"
-            "白名单内的构建/测试/只读命令直接执行，其余命令需要用户确认；"
-            "删除、推送、格式化磁盘等危险命令一律拒绝——删除文件请改用 delete_file。"
+            "在项目目录执行命令并返回输出（默认 120 秒超时）。"
+            "优先用结构化形式：mode=argv 时提供 executable 与 args，不经过 shell，"
+            "也是唯一可能被自动放行的形式；mode=shell 时提供完整 command 字符串，"
+            "始终需要用户确认。两种形式不得同时出现。"
+            "发布、推送、历史重写与破坏性命令一律拒绝——删除文件请改用 delete_file。"
+            "旧的白名单前缀只作为确认卡提示，不再自动放行；授权绑定到可执行文件、参数、目录与配置摘要。"
         ),
         parameters=_schema(
             {
-                "command": {"type": "string", "description": "完整命令行，例如 mvn -q test"},
+                "mode": {"type": "string", "enum": ["argv", "shell"],
+                         "description": "请求形式；argv=结构化可执行文件+参数，shell=完整命令行"},
+                "executable": {"type": "string",
+                               "description": "mode=argv 时的可执行文件名或路径，例如 mvn"},
+                "args": {"type": "array", "items": {"type": "string"},
+                         "description": "mode=argv 时的参数数组，按原样传给可执行文件，不经过 shell 解析"},
+                "command": {"type": "string", "description": "mode=shell 时的完整命令行，例如 mvn -q test"},
                 "cwd": {"type": "string", "description": "相对项目根的子目录（可选）"},
                 "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 600,
                                 "description": "超时秒数，默认 120"},
             },
-            ["command"],
         ),
         # Fallback only: the server rewrites this per call from the command policy.
-        # 这里的 permission 只是兜底值，实际下发的是 server 按白名单计算出的生效值。
+        # 这里的 permission 只是兜底值，实际下发的是 server 按命令策略计算出的生效值。
         permission=Permission.CONFIRM,
         timeout_sec=120,
     ),
 ]
+
+# Advertised only when the Shell declares ``code-navigation-v1``; the IDE owns the
+# index, so an unsupported answer is a report, never a guess.
+# 只有 Shell 声明 code-navigation-v1 时才注册：索引在 IDE 侧，不支持时如实报告而不是猜测。
+NAVIGATION_TOOL = ToolDef(
+    name="code_navigation",
+    description=(
+        "用 IDE 索引查询符号定义、引用或文件大纲（只读，默认 2 秒超时，最多 200 条）。"
+        "operation=definitions/references 需要 path 与 line/column（1 起始行、0 起始 UTF-16 列），"
+        "document_symbols 只需要 path。"
+        "返回 JSON：{status, items:[{path,line,column,endLine,endColumn,kind,signature}], truncated}；"
+        "status 为 ok|unsupported|indexing|timeout|error——非 ok 时不要臆测结果，改用 read_file/search_code。"
+    ),
+    parameters=_schema(
+        {
+            "operation": {"type": "string",
+                          "enum": ["definitions", "references", "document_symbols"],
+                          "description": "查询类型"},
+            "path": {"type": "string", "description": "文件路径，相对项目根或绝对路径"},
+            "line": {"type": "integer", "minimum": 1, "description": "definitions/references：1 起始行号"},
+            "column": {"type": "integer", "minimum": 0, "description": "definitions/references：0 起始 UTF-16 列"},
+            "max_results": {"type": "integer", "minimum": 1, "maximum": 200,
+                            "description": "最多结果数，默认 50"},
+            "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 10,
+                            "description": "超时秒数，默认 2"},
+        },
+        ["operation", "path"],
+    ),
+    permission=Permission.AUTO,
+    timeout_sec=2,
+)
 
 
 class RemoteToolProxy:

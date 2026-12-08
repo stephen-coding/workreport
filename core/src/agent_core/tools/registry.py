@@ -16,6 +16,7 @@ LOGGER = logging.getLogger(__name__)
 READ_ONLY_TOOLS = frozenset({
     "read_file", "list_dir", "search_code", "git_log", "git_diff", "diagnostics",
     "memory_recall", "subagent_list", "team_list", "team_read", "code_search",
+    "code_navigation",
 })
 
 ToolHandler = Callable[[ToolCall], Awaitable[ToolResult]]
@@ -40,6 +41,11 @@ class ToolRegistry:
 
     def get(self, name: str) -> Optional[ToolDef]:
         return self._defs.get(name)
+
+    def unregister(self, name: str) -> None:
+        """Drop an optional tool (e.g. a capability the Shell did not advertise)."""
+        self._defs.pop(name, None)
+        self._handlers.pop(name, None)
 
     def handler(self, name: str) -> Optional[ToolHandler]:
         return self._handlers.get(name)

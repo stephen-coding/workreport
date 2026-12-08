@@ -12,6 +12,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from agent_core.agent.change_summary import has_pending, normalize_summary
+from agent_core.agent.working_set import WorkingSet
 from agent_core.protocol import ContextSnapshot, Message, Role, RpcError
 
 LOGGER = logging.getLogger(__name__)
@@ -64,6 +65,11 @@ class Session:
         self.team_runs: List[Dict[str, Any]] = []
         self.review_summary: Optional[Dict[str, Any]] = None
         self.review_error = False
+        # Deterministic facts the turn is holding on to (constraints, active todos,
+        # changed files, evidence IDs, unresolved executions). Rebuilt from runtime
+        # records, never from the model's own prose.
+        # 确定性工作集：约束、清单、改动文件、证据 ID 与未决执行；不采信模型自述。
+        self.working_set = WorkingSet(task_id=session_id)
         # Title and updated_at are what the history list shows.
         self.title: str = ""
         self.updated_at: int = 0

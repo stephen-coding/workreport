@@ -1,10 +1,13 @@
 """End-to-end smoke test for ``run_command`` policy.
 
-Three chats against a mock OpenAI-compatible SSE server:
-  1. ``git status``        -> tool/invoke carries ``permission=auto`` (allowlist)
-  2. ``python deploy.py``  -> tool/invoke carries ``permission=confirm``
-  3. ``git push origin master`` -> no tool/invoke at all; the model receives the
-     refusal text as the tool result.
+A Shell that advertises ``workspace-trust-v1`` must grant trust before any work
+starts, and automatic command authority exists only in a trusted workspace:
+
+  0. ``chat/start`` in a restricted workspace -> refused with ``TRUST_REQUIRED``
+  1. ``git status`` as structured argv -> tool/invoke carries ``permission=auto``
+  2. ``python deploy.py`` as a shell line -> tool/invoke carries ``permission=confirm``
+  3. ``git push origin master`` (shell and argv) -> no tool/invoke at all; the model
+     receives the refusal text as the tool result.
 
 Usage: ``python core/scripts/smoke_command.py``
 """
@@ -23,8 +26,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 CORE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_DIR = os.path.join(CORE_DIR, "src")
 
-# Swapped between chats; the mock serves the current command on its first round.
-STATE = {"command": "git status"}
+# Swapped between chats; the mock serves the current payload on its first round.
+STATE = {"arguments": {"command": "git status"}}
 BODIES = []
 
 FINAL_ROUND_SSE = [
@@ -33,12 +36,12 @@ FINAL_ROUND_SSE = [
 ]
 
 
-def tool_round(command: str):
-    arguments = json.dumps({"command": command}, ensure_ascii=False)
+def tool_round(arguments: dict):
     return [
         {"choices": [{"delta": {"tool_calls": [{
             "index": 0, "id": "call_cmd",
-            "function": {"name": "run_command", "arguments": arguments},
+            "function": {"name": "run_command",
+                         "arguments": json.dumps(arguments, ensure_ascii=False)},
         }]}}]},
         {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
     ]
@@ -51,7 +54,7 @@ class MockLLMHandler(BaseHTTPRequestHandler):
         messages = body.get("messages") or []
         BODIES.append(messages)
         has_tool_result = any(m.get("role") == "tool" for m in messages)
-        chunks = FINAL_ROUND_SSE if has_tool_result else tool_round(STATE["command"])
+        chunks = FINAL_ROUND_SSE if has_tool_result else tool_round(STATE["arguments"])
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -112,6 +115,11 @@ def main() -> int:
                 return msg
         return None
 
+    def call(payload, timeout=10.0):
+        """Send one request and wait for the response carrying the same id."""
+        send(payload)
+        return wait_for(lambda m: m.get("id") == payload.get("id"), timeout=timeout)
+
     def drain(seconds=1.0):
         """Drop notifications that belong to the previous chat."""
         deadline = time.time() + seconds
@@ -123,30 +131,39 @@ def main() -> int:
 
     failures = []
 
-    def run_chat(session: str, command: str, expect_invoke: bool) -> None:
-        STATE["command"] = command
+    def label_of(arguments: dict) -> str:
+        """A printable name for one run_command payload."""
+        if arguments.get("mode") == "argv":
+            argv = [str(arguments.get("executable") or "")]
+            argv.extend(str(item) for item in arguments.get("args") or [])
+            return " ".join(argv)
+        return str(arguments.get("command") or "")
+
+    def run_chat(session: str, arguments: dict, expect_invoke: bool) -> None:
+        label = label_of(arguments)
+        STATE["arguments"] = arguments
         drain(0.3)
         send({"id": "chat-" + session, "method": "chat/start", "params": {
-            "sessionId": session, "message": "跑一下命令：" + command,
+            "sessionId": session, "message": "跑一下命令：" + label,
         }})
         if not wait_for(lambda m: m.get("id") == "chat-" + session, timeout=10):
-            failures.append("%s: chat/start not answered" % command)
+            failures.append("%s: chat/start not answered" % label)
             return
         if expect_invoke:
             invoke = wait_for(lambda m: m.get("method") == "tool/invoke", timeout=20)
             if not invoke:
-                failures.append("%s: no tool/invoke" % command)
+                failures.append("%s: no tool/invoke" % label)
                 return
             params = invoke["params"]
             print("OK tool/invoke", params["toolName"], "permission=",
                   params.get("permission"))
             if params["toolName"] != "run_command":
-                failures.append("%s: unexpected tool %s" % (command, params["toolName"]))
+                failures.append("%s: unexpected tool %s" % (label, params["toolName"]))
             if params.get("permission") != STATE["expected"]:
                 failures.append("%s: permission %r != %r"
-                                % (command, params.get("permission"), STATE["expected"]))
-            if params.get("params", {}).get("command") != command:
-                failures.append("%s: command not forwarded verbatim" % command)
+                                % (label, params.get("permission"), STATE["expected"]))
+            if params.get("params") != arguments:
+                failures.append("%s: params not forwarded verbatim" % label)
             send({"id": "tr-" + session, "method": "tool/result", "params": {
                 "toolCallId": params["toolCallId"], "ok": True, "result": "exit 0",
             }})
@@ -155,11 +172,11 @@ def main() -> int:
         finish = wait_for(lambda m: m.get("method") in ("chat/finish", "chat/error"),
                           timeout=30)
         if finish is None:
-            failures.append("%s: chat did not finish" % command)
+            failures.append("%s: chat did not finish" % label)
         elif finish["method"] == "chat/error":
-            failures.append("%s: chat/error %r" % (command, finish["params"]))
+            failures.append("%s: chat/error %r" % (label, finish["params"]))
         else:
-            print("OK chat/finish", command)
+            print("OK chat/finish", label)
 
     try:
         if not wait_for(lambda m: m.get("method") == "core/hello", timeout=15):
@@ -173,15 +190,43 @@ def main() -> int:
             "model": "mock",
         }})
 
+        # The trust contract starts empty: a Shell that speaks it cannot chat yet.
+        # 信任合约的初始状态是「未授信」：声明了它的 Shell 还不能开始工作。
+        send({"method": "ide/hello", "params": {
+            "protocolVersion": "1.0",
+            "capabilities": ["workspace-trust-v1", "command-policy-v1"],
+        }})
+        drain(0.3)
+        blocked = call({"id": "chat-restricted", "method": "chat/start", "params": {
+            "sessionId": "cmd-restricted", "message": "跑一下 git status",
+        }})
+        error = (blocked or {}).get("error") or {}
+        if blocked and blocked.get("ok") is False and error.get("code") == "TRUST_REQUIRED":
+            print("OK chat/start refused while the workspace is restricted")
+        else:
+            failures.append("restricted: chat/start was not refused with TRUST_REQUIRED (%r)"
+                            % (blocked,))
+
+        granted = call({"id": "trust-1", "method": "workspace/trust", "params": {
+            "state": "trusted", "epoch": 1, "source": "smoke",
+        }})
+        if granted and granted.get("ok") is not False \
+                and (granted.get("result") or granted).get("accepted"):
+            print("OK workspace/trust accepted (epoch 1)")
+        else:
+            failures.append("trust: workspace/trust not accepted (%r)" % (granted,))
+
         STATE["expected"] = "auto"
-        run_chat("cmd-auto", "git status", expect_invoke=True)
+        run_chat("cmd-auto", {"mode": "argv", "executable": "git", "args": ["status"]}, True)
         STATE["expected"] = "confirm"
-        run_chat("cmd-confirm", "python deploy.py", expect_invoke=True)
-        run_chat("cmd-deny", "git push origin master", expect_invoke=False)
+        run_chat("cmd-confirm", {"command": "python deploy.py"}, True)
+        run_chat("cmd-deny", {"command": "git push origin master"}, False)
+        run_chat("cmd-deny-argv", {"mode": "argv", "executable": "git",
+                                  "args": ["push", "origin", "master"]}, False)
 
         # The refusal must reach the model as the tool result.
         denied = any(
-            any(m.get("role") == "tool" and "已拒绝执行危险命令" in (m.get("content") or "")
+            any(m.get("role") == "tool" and "已拒绝执行" in (m.get("content") or "")
                 for m in messages)
             for messages in BODIES
         )

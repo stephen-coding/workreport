@@ -107,6 +107,20 @@ class ChatConfig(BaseModel):
     # D-A: once the pre-review checkpoint is approved, member writes/commands in
     # that implementation phase run without per-edit diff cards.
     team_auto_after_preapprove: bool = True
+    # ---- 3.5-3.7 reliability knobs (both shells push the same keys) -------------
+    # suggest: propose checks and ask; run_approved: only an approved workflow;
+    # off: hand off with verification explicitly unverified.
+    # 验证模式：suggest 建议并请求授权；run_approved 只跑已授权流程；off 明确标注未验证。
+    verification_mode: str = "suggest"
+    # Combined input/output tokens per root task; 0 disables the guard.
+    # 根任务输入+输出 token 合计上限；0 表示不限制。
+    root_token_budget: int = 100000
+    # Eligible files per project; exceeding it reports partial coverage.
+    # 单个项目参与索引的文件上限；超出时明确报告覆盖不完整。
+    index_max_files: int = 50000
+    # Host-approved check profiles: {profileId, executable, args, cwd, scope, ...}.
+    # 宿主机批准的验证档案；项目文件不能自我批准。
+    verification_profiles: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class ContextSnapshot(BaseModel):
@@ -136,6 +150,14 @@ class ErrorCode:
     SESSION_BUSY = "SESSION_BUSY"
     DEFERRED_AFTER_ASK = "DEFERRED_AFTER_ASK"
     SKIPPED_AFTER_FAILURE = "SKIPPED_AFTER_FAILURE"
+    # 3.5-3.7 additions: fail-closed codes the Shells render directly.
+    # 3.5-3.7 新增：Shell 直接展示的失败关闭错误码。
+    INVALID_TOOL_ARGUMENTS = "INVALID_TOOL_ARGUMENTS"
+    RUNTIME_STORE_FAILED = "RUNTIME_STORE_FAILED"
+    TRUST_REQUIRED = "TRUST_REQUIRED"
+    NOT_AUTHORIZED = "NOT_AUTHORIZED"
+    EVIDENCE_STALE = "EVIDENCE_STALE"
+    USAGE_EXHAUSTED = "USAGE_EXHAUSTED"
 
 
 class RpcError(Exception):
