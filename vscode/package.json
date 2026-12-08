@@ -162,7 +162,7 @@
         "agentCoder.commandAllowlist": {
           "type": "array",
           "default": [],
-          "description": "免确认的终端命令前缀；留空使用内置白名单（mvn / npm / pytest / git status ...）。不在名单内的命令每次确认，危险命令一律拒绝",
+          "description": "历史命令偏好（3.7.0 起只作确认卡提示，不再自动放行）。自动执行只发生在受信任工作区里的结构化 argv；shell 命令行每次确认，发布 / 推送 / 历史重写一律拒绝",
           "items": {
             "type": "string"
           }
@@ -179,6 +179,43 @@
           "items": {
             "type": "object"
           }
+        },
+        "agentCoder.verificationMode": {
+          "type": "string",
+          "enum": [
+            "suggest",
+            "run_approved",
+            "off"
+          ],
+          "enumDescriptions": [
+            "只在需要时建议验证命令，不自动执行",
+            "已批准的验证档案可直接执行，仍记录退出码与未保存文档",
+            "不主动建议或执行验证"
+          ],
+          "default": "suggest",
+          "description": "验证模式：只信宿主批准的验证档案；退出码 0 不等于测试通过"
+        },
+        "agentCoder.verificationProfiles": {
+          "type": "array",
+          "default": [],
+          "description": "已批准的验证档案：每项含 id、executable、args，参数必须完全匹配才能产生验证事实",
+          "items": {
+            "type": "object"
+          }
+        },
+        "agentCoder.rootTokenBudget": {
+          "type": "number",
+          "default": 100000,
+          "minimum": 1000,
+          "maximum": 10000000,
+          "description": "单个任务的根级 token 预算；达到 80% 时提示，超出后停止启动新工作"
+        },
+        "agentCoder.indexMaxFiles": {
+          "type": "number",
+          "default": 50000,
+          "minimum": 100,
+          "maximum": 1000000,
+          "description": "代码索引最多收录的文件数；超出后按忽略策略排序保留前若干文件"
         }
       }
     }

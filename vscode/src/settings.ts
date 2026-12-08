@@ -44,6 +44,29 @@ export function responseLanguage(): string {
   return (RESPONSE_LANGUAGES as readonly string[]).includes(configured) ? configured : "auto";
 }
 
+// Verification mode, same three values as IntelliJ. Only an approved profile can
+// produce evidence, and a zero exit code is not the same as "tests passed".
+// 验证模式与 IntelliJ 同一组取值；只有已批准的档案能产生证据，退出码 0 不等于测试通过。
+export const VERIFY_SUGGEST = "suggest";
+export const VERIFY_RUN_APPROVED = "run_approved";
+export const VERIFY_OFF = "off";
+
+export function verificationMode(): string {
+  const configured = vscode.workspace.getConfiguration("agentCoder")
+    .get<string>("verificationMode", VERIFY_SUGGEST);
+  return configured === VERIFY_RUN_APPROVED || configured === VERIFY_OFF ? configured : VERIFY_SUGGEST;
+}
+
+// Approved verification profiles: the only commands whose exit code may become evidence.
+// 已批准的验证档案：只有这些命令的退出码能成为验证证据。
+export function verificationProfiles(): Array<Record<string, unknown>> {
+  const configured = vscode.workspace.getConfiguration("agentCoder")
+    .get<unknown[]>("verificationProfiles", []);
+  return Array.isArray(configured)
+    ? configured.filter((item): item is Record<string, unknown> => !!item && typeof item === "object")
+    : [];
+}
+
 // The key lives outside the settings (SecretStorage / env, see secrets.ts), so it
 // is passed in rather than read here.
 // Key 不在设置里读（见 secrets.ts），由调用方传入。
@@ -75,7 +98,17 @@ export function collectSettings(apiKey: string): Record<string, unknown> {
     // 回答语言与界面语言：Core 据此生成一条提示词段落，主代理/子代理/团队成员共享。
     response_language: responseLanguage(),
     ui_locale: vscode.env?.language || "zh-CN",
+    // 3.7 knobs, pushed so both shells configure one Core identically.
+    // 3.7 开关，两端下发同一套字段，Core 行为一致。
+    verification_mode: verificationMode(),
+    root_token_budget: config.get<number>("rootTokenBudget", 100000),
+    index_max_files: config.get<number>("indexMaxFiles", 50000),
   };
+
+  const profiles = verificationProfiles();
+  if (profiles.length > 0) {
+    settings.verification_profiles = profiles;
+  }
 
   if (apiKey) {
     settings.api_key = apiKey;

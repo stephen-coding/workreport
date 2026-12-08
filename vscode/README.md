@@ -118,6 +118,11 @@ IntelliJ shell.
 | Agent teams (picker / pre-review / blackboard) | yes | **yes** (3.3.0) |
 | Change review (`after_apply` ledger, Diff / Keep / Undo) | yes | **yes** (3.4.0) |
 | Answer language (`responseLanguage`) | yes | **yes** (3.4.0) |
+| Workspace trust (`workspace-trust-v1`, epoch) | yes (platform trusted-project state) | **yes** (3.7.0, `workspace.isTrusted`) |
+| Durable execution records + `runtime/reconcile` | yes | **yes** (3.7.0, `executions-v1/journal.jsonl`) |
+| Verification evidence (`verificationProfiles` / `verificationMode`) | yes | **yes** (3.7.0) |
+| Root token budget / index file cap | yes | **yes** (3.7.0) |
+| Workspace change hints (`workspace/events`) | yes (VFS listener) | **yes** (3.7.0, file system watcher) |
 | Reasoning / thinking stream (`chat/reasoning`) | yes (folded row above the answer) | **no** — the notification is additive and silently ignored; `chat/token` still carries the answer |
 
 ## Packaged Core

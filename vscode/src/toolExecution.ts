@@ -12,6 +12,9 @@ export interface ToolRequest {
   permission?: string;
   editReviewMode?: string;
   executionTimeoutSec?: number;
+  // Core-normalised decision for a command: mode argv|shell, executable, args, cwd.
+  // Core 归一化后的命令决定：mode argv|shell、executable、args、cwd。
+  execution?: Record<string, unknown>;
   params?: Record<string, unknown>;
 }
 
@@ -33,6 +36,9 @@ export class ToolContext {
   readonly persistentId: string;
   readonly fingerprint: string;
   readonly changeRefs: string[] = [];
+  // Structured facts about a command run; only approved profiles produce them.
+  // 命令执行的结构化事实；只有已批准的档案会产生。
+  verification?: Record<string, unknown>;
   private executionTimer?: ReturnType<typeof setTimeout>;
   private phaseTimer?: ReturnType<typeof setTimeout>;
   private phaseInitialized = false;
@@ -194,13 +200,17 @@ export class ToolExecutions {
         if (READ_ONLY.has(request.toolName || "")) { context.running(); }
         const result = await run(context);
         if (!context.committed) { context.check(); }
-        finish({ ok: true, state: "succeeded", result, changeRefs: context.changeRefs });
+        finish({ ok: true, state: "succeeded", result, changeRefs: context.changeRefs,
+          ...(context.verification ? { verification: context.verification } : {}) });
       } catch (error) {
         const failure = error instanceof ToolFailure ? error : undefined;
         const change = error instanceof ChangeError ? error : undefined;
         finish({ ok: false, state: change?.code === "TOOL_RESULT_UNKNOWN" || context.committed ? "unknown" : failure?.state ?? "failed",
           errorCode: failure?.code ?? change?.code ?? (context.committed ? "TOOL_RESULT_UNKNOWN" : "TOOL_FAILED"),
           changeRefs: context.changeRefs,
+          // A failed run is still an observation: the exit code belongs in evidence.
+          // 失败同样是一次观测：退出码属于证据。
+          ...(context.verification ? { verification: context.verification } : {}),
           error: error instanceof Error ? error.message : String(error) });
       }
     };

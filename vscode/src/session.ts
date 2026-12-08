@@ -13,8 +13,15 @@ import { ensureApiKey } from "./secrets";
 import { ToolRunner } from "./tools";
 import { ChangeSync, hasPendingChanges } from "./changes/sync";
 import { REVIEW_CAPABILITY, ReviewSummary } from "./changes/summary";
+import { ExecutionJournal } from "./executionJournal";
+import { TRUST_CAPABILITY, WorkspaceTrustState, offerTrust } from "./trust";
+import { WorkspaceMonitor } from "./workspaceMonitor";
 import { showDiff } from "./diff";
 import { t } from "./strings";
+
+// Execution results may carry facts the Core can record as evidence.
+// 执行结果可以带上 Core 能记为证据的事实。
+const VERIFICATION_CAPABILITY = "verification-evidence-v1";
 
 export class CoreSession {
   private connection?: RpcConnection;
@@ -31,7 +38,16 @@ export class CoreSession {
   private disposed = false;
   private readonly projectRoot: string;
   private readonly projectId: string;
+  private readonly dataDir: string;
   private readonly toolRunner: ToolRunner;
+  // Host authority: VS Code's workspace trust, with a monotonic epoch.
+  // 宿主权威：VS Code 的工作区信任，带递推 epoch。
+  private readonly trust: WorkspaceTrustState;
+  // Durable command attempts; reconciled with the Core after every hello.
+  // 持久的命令尝试记录；每次握手后与 Core 核对。
+  private readonly journal: ExecutionJournal;
+  private monitor?: WorkspaceMonitor;
+  private readonly trustWatch: vscode.Disposable[];
   private readonly reviewSyncs = new WeakMap<RpcConnection, ChangeSync>();
   // Last summary shown in the strip; review actions reuse its revision and change set.
   // 变更区当前展示的摘要；审阅动作用它的 revision 与变更集合。
@@ -56,8 +72,18 @@ export class CoreSession {
     this.projectRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
     this.projectId = createHash("sha1").update(this.projectRoot).digest("hex").slice(0, 12);
     this.sessionId = this.projectId;
-    this.toolRunner = new ToolRunner(this.projectRoot, join(homedir(), ".agent", "data", this.projectId));
+    this.dataDir = join(homedir(), ".agent", "data", this.projectId);
+    this.trust = new WorkspaceTrustState(context);
+    this.journal = new ExecutionJournal(this.dataDir);
+    this.toolRunner = new ToolRunner(this.projectRoot, this.dataDir);
     this.toolRunner.setReviewSync((id, connection) => this.refreshReview(connection, id));
+    // A trust grant or a different folder changes the authority scope; the Core
+    // must hear about it immediately, not on the next restart.
+    // 信任授予或工作区目录变化都会改变授权范围，Core 必须立即知道，而不是等下次重启。
+    this.trustWatch = [
+      vscode.workspace.onDidGrantWorkspaceTrust(() => this.pushTrust()),
+      vscode.workspace.onDidChangeWorkspaceFolders(() => this.pushTrust()),
+    ];
     this.keyReady = this.loadApiKey();
     this.panel.setHandlers({
       onSend: (text) => void this.send(text),
@@ -124,7 +150,7 @@ export class CoreSession {
     if (!executable && !python) {
       throw new Error("未找到 Python（需 3.9+）。请设置 agentCoder.pythonPath 或 AGENT_PYTHON");
     }
-    const dataDir = join(homedir(), ".agent", "data", this.projectId);
+    const dataDir = this.dataDir;
     const connection = new RpcConnection({
       executable,
       python,
@@ -163,9 +189,19 @@ export class CoreSession {
       // ``ask-user`` promises a renderable question card; without it the Core skips ask_user
       // instead of waiting for an answer that cannot arrive.
       // ask-user 表示本 Shell 能渲染提问卡；不声明时 Core 直接跳过提问而不等超时。
-      capabilities: ["team", "tool-lifecycle-v2", REVIEW_CAPABILITY, "ask-user"],
+      capabilities: ["team", "tool-lifecycle-v2", REVIEW_CAPABILITY, "ask-user",
+        TRUST_CAPABILITY, VERIFICATION_CAPABILITY],
     });
+    // Trust before any work: the Core refuses to start a task in a restricted workspace.
+    // 先交信任结论再开工：受限工作区里 Core 拒绝启动任务。
+    connection.notify("workspace/trust", this.trust.payload());
     connection.notify("settings/update", collectSettings(this.apiKey));
+    // One watcher per process: it forwards change hints, never content.
+    // 每个进程一个监听器：只转发变更提示，不传内容。
+    this.monitor?.dispose();
+    this.monitor = new WorkspaceMonitor(this.projectRoot,
+      (method, params) => { if (this.connection === connection) { connection.notify(method, params); } },
+      () => this.trust.isTrusted);
     this.panel.setStatus(t("status.starting"));
   }
 
@@ -705,6 +741,9 @@ export class CoreSession {
 
   dispose(): void {
     this.disposed = true;
+    for (const watch of this.trustWatch) { watch.dispose(); }
+    this.monitor?.dispose();
+    this.monitor = undefined;
     this.toolRunner.dispose();
     this.coreEpoch++;
     this.sendEpoch++;
@@ -717,6 +756,54 @@ export class CoreSession {
     this.connection = undefined;
     this.sendState = "idle";
     this.earlyEvents = [];
+  }
+
+  // ------------------------------------------------------------- trust/runtime
+
+  // Re-publish the host's trust answer; the epoch makes an old frame useless.
+  // 重新发布宿主的信任结论；epoch 让旧帧失效。
+  private pushTrust(): void {
+    const connection = this.connection;
+    if (!connection || !connection.isAlive()) { return; }
+    try {
+      connection.notify("workspace/trust", this.trust.payload());
+    } catch {
+      // The connection died between the check and the write; the next hello resends.
+      // 检查与写入之间连接可能断掉，下次握手会重发。
+    }
+  }
+
+  // Report every durable command attempt in pages of the contract's size. The
+  // Core merges them with its own intents: a terminal record is imported, a bare
+  // intent stays unknown, and nothing is ever replayed.
+  // 按契约的页大小上报所有持久命令尝试；Core 与之合并：有终态就导入，
+  // 只有意图则保持未知，任何情况都不重放。
+  private reconcileRuntime(): void {
+    const connection = this.connection;
+    if (!connection || !connection.isAlive()) { return; }
+    let entries;
+    try {
+      entries = this.journal.recent(0);
+    } catch {
+      return;
+    }
+    const snapshotId = randomUUID();
+    const pageSize = 100;
+    const pages = Math.max(1, Math.ceil(entries.length / pageSize));
+    for (let page = 0; page < pages; page++) {
+      const share = entries.slice(page * pageSize, page * pageSize + pageSize).map((entry) => {
+        const item: Record<string, unknown> = {
+          invocationId: entry.invocationId,
+          taskId: entry.taskId,
+          state: entry.state,
+        };
+        if (typeof entry.exitCode === "number") { item.exitCode = entry.exitCode; }
+        if (entry.changeRefs.length > 0) { item.changeRefs = entry.changeRefs; }
+        return item;
+      });
+      void connection.request("runtime/reconcile",
+        { snapshotId, page, pages, complete: true, entries: share }).catch(() => undefined);
+    }
   }
 
   // ----------------------------------------------------------- notifications
@@ -771,6 +858,10 @@ export class CoreSession {
       case "core/hello": {
         const supported = Array.isArray(params.capabilities) && params.capabilities.includes(REVIEW_CAPABILITY);
         this.toolsCapable = supported;
+        // Startup order: trust, then ledger and runtime reconciliation, then ordinary work.
+        // 启动顺序：先交信任，再核对账本与运行时记录，最后才是正常工作。
+        this.pushTrust();
+        this.reconcileRuntime();
         // Without the ledger capability after_apply must not write silently.
         // 没有账本能力时 after_apply 不能静默写入。
         this.toolRunner.setEditReview(editReviewMode() === AFTER_APPLY, supported);
@@ -901,6 +992,10 @@ export class CoreSession {
         this.withdrawAsks(false);
         this.settleTools();
         const error = (params.error ?? {}) as Record<string, unknown>;
+        // A restricted workspace fails here rather than in settings, so offer the
+        // trust prompt at the point where the user hit the wall.
+        // 受限工作区在这里失败而不是在设置里，因此在用户碰壁的位置给出信任入口。
+        if (String(error.code ?? "") === "TRUST_REQUIRED") { void offerTrust(); }
         this.currentTaskId = null;
         this.sendState = "idle";
         this.panel.appendSystem(`\n[错误:${String(error.code ?? "UNKNOWN")}] ${String(error.message ?? "")}`);

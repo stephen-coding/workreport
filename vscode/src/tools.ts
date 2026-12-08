@@ -1,7 +1,7 @@
 // Shell-side tool implementations for tool/invoke (files, search, git, edits).
 // tool/invoke 的 Shell 侧工具实现（文件、搜索、Git、编辑）。
 
-import { execFile, spawn } from "child_process";
+import { execFile, spawn, ChildProcess } from "child_process";
 import { promises as fs } from "fs";
 import { basename, isAbsolute, relative, resolve, sep } from "path";
 import { promisify } from "util";
@@ -19,6 +19,8 @@ import { decodeText, encodeText } from "./changes/text";
 import { DocumentTicket, VscodeFiles } from "./changes/vscodeFiles";
 import { ChangeReview, reconcileInterrupted, ReviewRequest, ReviewResult } from "./changes/review";
 import { changeSummary, ReviewSummary } from "./changes/summary";
+import { ExecutionJournal, JournalIdentity } from "./executionJournal";
+import { verificationMode, verificationProfiles, VERIFY_OFF } from "./settings";
 
 const execFileAsync = promisify(execFile);
 const MAX_FILE_BYTES = 512 * 1024;
@@ -53,8 +55,35 @@ export interface ChangeDiff {
   current?: string;
 }
 
+// One normalized launch: a direct executable with its full argv (the executable is
+// argv[0], exactly as it appears on a command line), or one shell line. The Core
+// decides which; this side only starts it.
+// 归一化后的启动方式：直接启动（argv[0] 就是可执行文件，与命令行一致），或一整行
+// shell 命令。由 Core 决定，本侧只负责启动。
+interface Launch {
+  mode: "argv" | "shell";
+  executable: string;
+  argv: string[];
+  command: string;
+  cwd: string;
+  display: string;
+  descriptor: Record<string, unknown>;
+}
+
+// What the process actually did. Resolved even when it never started, so the
+// caller can always tell "did not run" apart from "ran and failed".
+// 进程实际发生了什么。即使从未启动也会得到结果，调用方总能区分「没跑」与「跑了但失败」。
+interface ExecOutcome {
+  text: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  aborted: boolean;
+  spawnError?: string;
+}
+
 export class ToolRunner {
   private readonly executions = new ToolExecutions();
+  private readonly journal: ExecutionJournal;
   private changes?: Promise<ChangeExecutor<DocumentTicket>>;
   private syncReview?: (sessionId: string, connection: RpcConnection) => Promise<void>;
   // 写后审阅（默认）在 Core 支持账本能力时跳过逐次预览；删除始终单独确认。
@@ -71,7 +100,9 @@ export class ToolRunner {
     return this.afterApply && this.reviewSupported && (toolName === "write_file" || toolName === "edit_file");
   }
 
-  constructor(private readonly projectRoot: string, private readonly dataDir: string) {}
+  constructor(private readonly projectRoot: string, private readonly dataDir: string) {
+    this.journal = new ExecutionJournal(dataDir);
+  }
 
   private changeService(): Promise<ChangeExecutor<DocumentTicket>> {
     if (!this.changes) {
@@ -450,15 +481,18 @@ export class ToolRunner {
 
   // ---------------------------------------------------------------- terminal
 
-  private async runCommand(args: Record<string, unknown>, permission: string, context: ToolContext): Promise<string> {
-    const command = this.stringArg(args, "command").trim();
-    if (!command) {
-      throw new Error("缺少参数 command");
-    }
-    const cwd = args.cwd ? this.resolvePath(args.cwd) : resolve(this.projectRoot);
-    const stat = await fs.stat(cwd).catch(() => null);
+  // The Core decides *what* runs (mode/executable/args/cwd after its own policy
+  // checks); this side only launches it and records what happened. A shell string
+  // is always confirmed again, because a wrapper could hide anything.
+  // Core 决定跑什么（策略检查后的 mode/executable/args/cwd）；本侧只负责启动并记录。
+  // shell 字符串一律重新确认，因为包装脚本可以藏任何东西。
+  private async runCommand(args: Record<string, unknown>, permission: string,
+                           context: ToolContext): Promise<string> {
+    const launch = this.launchOf(args, context.request.execution);
+    const stat = await fs.stat(launch.cwd).catch(() => null);
     if (!stat?.isDirectory()) {
-      throw new Error(`工作目录不存在: ${this.relativeLabel(cwd)}`);
+      throw new ToolFailure("INVALID_ARGUMENT", `工作目录不存在: ${this.relativeLabel(launch.cwd)}`,
+        "not_executed");
     }
     const requested = this.numberArg(args, "timeout_sec") ?? DEFAULT_COMMAND_TIMEOUT_SEC;
     const timeoutSec = Math.min(
@@ -469,10 +503,100 @@ export class ToolRunner {
     // 只有白名单内的命令会是 auto，其余都会先弹窗确认。
     if (permission !== "auto") {
       await context.approval((signal) => confirmAction(
-        t("confirm.command", this.relativeLabel(cwd), command), signal));
+        t("confirm.command", this.relativeLabel(launch.cwd), launch.display), signal));
     }
     context.running();
-    return this.exec(command, cwd, timeoutSec, context);
+    const identity: JournalIdentity = {
+      invocationId: context.request.invocationId ?? "",
+      taskId: context.request.taskId,
+      sessionId: context.request.sessionId,
+    };
+    // Written before the process exists: from here on an interrupted attempt is visible.
+    // 在进程存在之前写入：此后被中断的尝试也能看到。
+    this.journal.intent(identity, launch.descriptor);
+    const startedAt = Date.now();
+    const outcome = await this.exec(launch, timeoutSec, context);
+    if (outcome.spawnError) {
+      this.journal.settle(identity, "failed", undefined, context.changeRefs);
+      throw new ToolFailure("COMMAND_FAILED", `执行失败: ${outcome.spawnError}`);
+    }
+    // Only an approved profile in argv form can become evidence.
+    // 只有 argv 形态且命中已批准档案的执行才能成为证据。
+    context.verification = this.verificationFacts(launch, outcome.exitCode, startedAt, context);
+    if (outcome.aborted || outcome.timedOut) {
+      this.journal.settle(identity, "cancelled", outcome.exitCode, context.changeRefs);
+      throw new ToolFailure(outcome.timedOut ? "TOOL_TIMEOUT" : "CANCELLED",
+        `${outcome.text}\n命令已停止`, "cancelled");
+    }
+    if (outcome.exitCode !== 0) {
+      this.journal.settle(identity, "failed", outcome.exitCode, context.changeRefs);
+      throw new ToolFailure("COMMAND_FAILED",
+        `${outcome.text}\n退出码: ${outcome.exitCode ?? "?"}（命令未成功，请根据上面的输出定位原因）`);
+    }
+    this.journal.settle(identity, "succeeded", 0, context.changeRefs);
+    return `${outcome.text}\n退出码: 0`;
+  }
+
+  // Two shapes: a structured argv (no shell involved) or a shell string. The
+  // Core's decision wins; raw arguments are only a fallback for older Cores.
+  // 两种形态：结构化 argv（不经 shell）或 shell 字符串。以 Core 的决定为准，
+  // 原始参数只给旧版 Core 兜底。
+  private launchOf(args: Record<string, unknown>, execution?: Record<string, unknown>): Launch {
+    const planned = execution ?? {};
+    const mode = typeof planned.mode === "string" ? planned.mode : "";
+    const cwd = this.commandCwd(planned.cwd, args.cwd);
+    if (mode === "argv") {
+      const executable = typeof planned.executable === "string" ? planned.executable.trim() : "";
+      if (!executable) {
+        throw new ToolFailure("INVALID_ARGUMENT", "缺少参数 executable", "not_executed");
+      }
+      const rest = Array.isArray(planned.args) ? planned.args.map(String) : [];
+      return argvLaunch(executable, [executable, ...rest], cwd, planned);
+    }
+    if (mode === "shell" && typeof planned.command === "string" && planned.command.trim()) {
+      return shellLaunch(planned.command.trim(), cwd, planned);
+    }
+    const rawArgv = Array.isArray(args.argv) ? args.argv.map(String) : [];
+    if (rawArgv.length > 0) {
+      return argvLaunch(rawArgv[0], rawArgv, cwd, planned);
+    }
+    const command = this.stringArg(args, "command").trim();
+    if (!command) {
+      throw new ToolFailure("INVALID_ARGUMENT", "缺少参数 command 或 argv", "not_executed");
+    }
+    return shellLaunch(command, cwd, planned);
+  }
+
+  private commandCwd(planned: unknown, raw: unknown): string {
+    if (typeof planned === "string" && planned.trim()) { return this.resolvePath(planned); }
+    if (typeof raw === "string" && raw.trim()) { return this.resolvePath(raw); }
+    return resolve(this.projectRoot);
+  }
+
+  // Facts only exist when the executable and every argument match an approved
+  // profile exactly: a wrapper script must not inherit the profile's authority.
+  // 只有可执行文件与全部参数都精确命中已批准档案时才产生事实：
+  // 包装脚本不能继承档案的权限。
+  private verificationFacts(launch: Launch, exitCode: number | null, startedAt: number,
+                            context: ToolContext): Record<string, unknown> | undefined {
+    if (launch.mode !== "argv" || !launch.executable) { return undefined; }
+    // A process killed by a signal has no exit code to cite.
+    // 被信号杀死的进程没有可引用的退出码。
+    if (exitCode === null || verificationMode() === VERIFY_OFF) { return undefined; }
+    const profile = matchProfile(launch.executable, launch.argv);
+    if (!profile) { return undefined; }
+    return {
+      profileId: profile,
+      executable: launch.executable,
+      args: launch.argv,
+      exitCode,
+      startedAt,
+      endedAt: Date.now(),
+      // Unsaved documents mean the tree does not match what was just tested.
+      // 存在未保存文档时，磁盘内容与刚刚被验证的内容不一致。
+      dirty: vscode.workspace.textDocuments.some(doc => doc.isDirty),
+      sessionId: context.request.sessionId ?? "",
+    };
   }
 
   // -------------------------------------------------------------- diagnostics
@@ -522,16 +646,17 @@ export class ToolRunner {
     return JSON.stringify({ count: kept.length, truncated, items: kept });
   }
 
-  private exec(command: string, cwd: string, timeoutSec: number, context: ToolContext): Promise<string> {
-    // Windows goes through cmd with a UTF-8 code page so Chinese output is readable;
-    // the command string itself is passed verbatim, never rewritten.
-    // Windows 先切 UTF-8 代码页，中文输出才不会乱码；命令本身原样传入。
-    const line = process.platform === "win32" ? `chcp 65001>nul & ${command}` : command;
-    return new Promise<string>((done, fail) => {
+  private exec(launch: Launch, timeoutSec: number, context: ToolContext): Promise<ExecOutcome> {
+    return new Promise<ExecOutcome>((done) => {
       context.check();
-      const child = spawn(line, {
-        cwd, shell: true, windowsHide: true, detached: process.platform !== "win32",
-      });
+      let child: ChildProcess;
+      try {
+        child = launch.mode === "shell" ? spawnShell(launch) : spawnArgv(launch);
+      } catch (error) {
+        done({ text: "", exitCode: null, timedOut: false, aborted: false,
+          spawnError: messageOf(error) });
+        return;
+      }
       let timedOut = false;
       const stop = (): void => {
         if (!child.pid) { return; }
@@ -554,38 +679,130 @@ export class ToolRunner {
       };
       child.stdout?.on("data", collect);
       child.stderr?.on("data", collect);
-      child.on("error", (error: NodeJS.ErrnoException) => {
+      const finish = (code: number | null, spawnError?: string): void => {
+        if (settled) { return; }
+        settled = true;
         clearTimeout(timer);
         context.signal.removeEventListener("abort", stop);
-        if (settled) {
-          return;
-        }
-        settled = true;
-        fail(new ToolFailure("COMMAND_FAILED", `执行失败: ${error.message}`));
-      });
-      child.on("close", (code) => {
-        clearTimeout(timer);
-        context.signal.removeEventListener("abort", stop);
-        if (settled) {
-          return;
-        }
-        settled = true;
         const body = captured.trim() === "" ? "（无输出）" : truncateOutput(captured.trim());
-        const status = code === null ? "已终止" : `退出码: ${code}`;
-        const hint = code === null || code === 0
-          ? ""
-          : "（命令未成功，请根据上面的输出定位原因）";
-        if (context.signal.aborted || timedOut) {
-          fail(new ToolFailure(timedOut ? "TOOL_TIMEOUT" : "CANCELLED",
-            `${body}\n命令已停止`, "cancelled"));
-        } else if (code !== 0) {
-          fail(new ToolFailure("COMMAND_FAILED", `${body}\n${status}${hint}`));
-        } else {
-          done(`${body}\n${status}`);
-        }
-      });
+        done({ text: body, exitCode: code, timedOut, aborted: context.signal.aborted, spawnError });
+      };
+      child.on("error", (error: NodeJS.ErrnoException) => finish(null, error.message));
+      child.on("close", (code) => finish(code));
     });
   }
+}
+
+// ---------------------------------------------------------------- launching
+
+function argvLaunch(executable: string, argv: string[], cwd: string,
+                    planned: Record<string, unknown>): Launch {
+  return {
+    mode: "argv", executable, argv, command: "", cwd,
+    display: argv.join(" "),
+    descriptor: descriptorOf("argv", executable, argv, cwd, planned),
+  };
+}
+
+function shellLaunch(command: string, cwd: string, planned: Record<string, unknown>): Launch {
+  return {
+    mode: "shell", executable: "", argv: [], command, cwd,
+    display: command,
+    descriptor: descriptorOf("shell", "", [], cwd, planned),
+  };
+}
+
+// What the journal records: what was launched, never the resolved interpreter or
+// environment values (they may carry credentials).
+// 日志只记启动了什么东西，不记解析后的解释器路径与环境取值（可能含凭据）。
+function descriptorOf(mode: string, executable: string, argv: string[], cwd: string,
+                      planned: Record<string, unknown>): Record<string, unknown> {
+  const descriptor: Record<string, unknown> = {
+    mode,
+    executable: executable || "shell",
+    args: argv,
+    cwd,
+  };
+  for (const key of ["requestHash", "category"]) {
+    if (typeof planned[key] === "string") { descriptor[key] = planned[key]; }
+  }
+  return descriptor;
+}
+
+// A shell line goes through the platform shell with a UTF-8 code page on Windows,
+// so Chinese output stays readable.
+// shell 形态经平台 shell 执行，Windows 下先切 UTF-8 代码页，中文输出才不乱码。
+function spawnShell(launch: Launch): ChildProcess {
+  if (process.platform === "win32") {
+    return spawn("cmd.exe", ["/d", "/s", "/c", `chcp 65001>nul & ${launch.command}`],
+      { cwd: launch.cwd, windowsHide: true });
+  }
+  return spawn("/bin/sh", ["-c", launch.command], { cwd: launch.cwd, detached: true });
+}
+
+// An argv launch does not go through a shell, with one exception: a Windows batch
+// file can only be started by one. Every token is quoted, and the confirmation
+// already showed the exact line that will run.
+// argv 形态不经过 shell，只有一个例外：Windows 批处理文件只能由 cmd 启动。
+// 每个参数都会被引号包住，而确认卡已经展示过将要执行的完整命令行。
+function spawnArgv(launch: Launch): ChildProcess {
+  const [executable, ...rest] = launch.argv;
+  const windows = process.platform === "win32";
+  if (windows && /\.(cmd|bat)$/i.test(executable)) {
+    const line = [executable, ...rest].map(quoteForCmd).join(" ");
+    return spawn("cmd.exe", ["/d", "/s", "/c", line], { cwd: launch.cwd, windowsHide: true });
+  }
+  // detached only exists to give the process its own group, so a timeout can kill
+  // the whole tree; Windows uses taskkill instead.
+  // detached 只是为了自成进程组，超时时能整棵树杀掉；Windows 用 taskkill 代替。
+  return spawn(executable, rest, { cwd: launch.cwd, windowsHide: windows, detached: !windows });
+}
+
+// cmd cannot escape a quote inside an argument; doubling is the closest
+// equivalent, and a token without special characters is left untouched.
+// cmd 无法在参数内转义引号，双写是最接近的做法；不含特殊字符的参数保持原样。
+function quoteForCmd(value: string): string {
+  if (value === "") { return '\"\"'; }
+  if (!/[\s"&|<>^%()]/.test(value)) { return value; }
+  return `"${value.replace(/"/g, '""')}"`;
+}
+
+// Exact identity only: same executable base name and the same arguments in the
+// same order. A prefix match would let a wrapper script borrow the profile's
+// authority, and an unapproved command's exit code proves nothing.
+// 只认精确身份：可执行文件基名相同、参数逐项一致。前缀匹配会让包装脚本借用档案的
+// 权限，而未批准命令的退出码什么都证明不了。
+function matchProfile(executable: string, argv: string[]): string | undefined {
+  if (!executable || argv.length === 0) { return undefined; }
+  const name = baseName(executable).toLowerCase();
+  for (const profile of verificationProfiles()) {
+    const id = typeof profile.profileId === "string" ? profile.profileId.trim() : "";
+    const declared = typeof profile.executable === "string" ? profile.executable : "";
+    if (!id || !declared) { continue; }
+    if (baseName(declared).toLowerCase() !== name) { continue; }
+    const expected = [baseName(declared), ...stringList(profile.args)];
+    if (expected.length !== argv.length) { continue; }
+    if (expected.every((item, index) => (index === 0 ? baseName(argv[0]) : argv[index]) === item)) {
+      return id;
+    }
+  }
+  return undefined;
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
+// Same notion of identity as the Core: last path segment, without ``.exe``.
+// 与 Core 相同的身份判定：最后一段路径，去掉 ``.exe``。
+function baseName(value: string): string {
+  const text = (value ?? "").trim().replace(/\\/g, "/");
+  const name = text.slice(text.lastIndexOf("/") + 1);
+  return /\.exe$/i.test(name) && name.length > 4 ? name.slice(0, -4) : name;
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 // Compact long output: keep the head (command echo) and the tail (failure).
