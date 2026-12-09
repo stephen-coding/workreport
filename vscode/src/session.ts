@@ -1005,15 +1005,20 @@ export class CoreSession {
       case "chat/finish":
         this.withdrawConfirms();
         this.withdrawAsks(false);
-        // A cancelled call never sends toolEnd: settle its row so it stops looking busy.
-        // 被取消的调用不会再有 toolEnd：收尾那一行，避免一直显示执行中。
-        this.settleTools();
+        // A cancelled call never sends toolEnd, and that must not read as a clean finish.
+        // 被取消的调用不会再有 toolEnd，不能因此报成干净收尾。
+        const unsettled = this.settleTools();
         this.currentTaskId = null;
         this.sendState = "idle";
         this.panel.finishMessage();
         this.appendUsage(params.usageTotal);
         this.panel.setBusy(false);
-        this.panel.setStatus(t("status.ready"));
+        if (unsettled > 0) {
+          this.panel.setStatus(t("status.turnEndedUnknown", unsettled));
+          this.panel.appendSystem("\n  " + t("msg.unsettledCalls", unsettled));
+        } else {
+          this.panel.setStatus(t("status.ready"));
+        }
         // A finished turn is when the ledger becomes actionable again.
         // 本轮结束后账本重新可操作。
         void this.refreshChanges();
@@ -1021,7 +1026,7 @@ export class CoreSession {
       case "chat/error": {
         this.withdrawConfirms();
         this.withdrawAsks(false);
-        this.settleTools();
+        const unsettled = this.settleTools();
         const error = (params.error ?? {}) as Record<string, unknown>;
         // A restricted workspace fails here rather than in settings, so offer the
         // trust prompt at the point where the user hit the wall.
@@ -1033,6 +1038,11 @@ export class CoreSession {
         this.panel.finishMessage();
         this.panel.setBusy(false);
         this.panel.setStatus(t("status.error"));
+        if (unsettled > 0) {
+          // The error says why the turn failed; this says what is still unaccounted for.
+          // 错误说明这一轮为什么失败，这条说明还有哪些调用没有结论。
+          this.panel.appendSystem(`\n${t("sys.hint", t("msg.unsettledCalls", unsettled))}`);
+        }
         // A failed turn may still have landed writes before it failed.
         // 失败的一轮也可能已写入文件。
         void this.refreshChanges();
@@ -1143,12 +1153,18 @@ export class CoreSession {
   }
 
   // Rows still open when the turn ends (cancel/failure) never get a toolEnd event.
-  // 本轮结束时仍未收尾的行（取消/失败）不会再有结束事件，这里统一标为已取消。
-  private settleTools(): void {
+  // 本轮结束时仍未收尾的行（取消/失败）不会再有结束事件。
+  // A missing end event only proves we never heard back; it does not prove the call was
+  // cancelled, and its effect may already have landed. The row therefore stays unknown.
+  // 缺结束事件只证明我们没收到回音，不证明调用被取消，副作用可能已经发生；所以保留「结果未知」。
+  private settleTools(): number {
+    let unsettled = 0;
     for (const [key, trace] of this.toolTraces) {
-      this.panel.setStep(key, `${trace.label} · ${stateText("cancelled")}`, "cancelled");
+      this.panel.setStep(key, `${trace.label} · ${stateText("unknown")}`, "unknown");
+      unsettled++;
     }
     this.toolTraces.clear();
+    return unsettled;
   }
 
   private snapshot(): Record<string, unknown> {

@@ -36,6 +36,7 @@ import com.workreport.agent.ui.design.UiMetrics;
 import com.workreport.agent.ui.design.UiTheme;
 import com.workreport.agent.ui.state.ExecutionState;
 import com.workreport.agent.ui.state.LedgerGuard;
+import com.workreport.agent.ui.state.TurnEnd;
 import com.workreport.plugin.settings.ModelProfile;
 import com.workreport.plugin.settings.ModelProfiles;
 import com.workreport.plugin.settings.ReportSettingsState;
@@ -98,6 +99,9 @@ public final class ChatSessionPanel extends JPanel {
     // Execution dimension only; authorization and ledger facts stay in their own fields.
     // 这里只装执行维度；授权与账本事实各用自己的字段，不用一个 busy 兼管。
     private volatile ExecutionState sendState = ExecutionState.IDLE;
+    // Calls that ended without an end event. Written only on the EDT, read when the turn closes.
+    // 没有结束事件的调用数；只在 EDT 上写，收尾时读。
+    private int unsettledCalls;
     private volatile boolean disposed;
     private volatile JsonRpcConnection taskConnection;
     private final Map<String, DialogWrapper> interactionDialogs = new HashMap<>();
@@ -597,6 +601,7 @@ public final class ChatSessionPanel extends JPanel {
         turnIn = 0;
         turnOut = 0;
         toolTraces.clear();
+        unsettledCalls = 0;
         activeSteps = 0;
         refreshMeta();
         setBusy(true);
@@ -861,7 +866,7 @@ public final class ChatSessionPanel extends JPanel {
                 transcript.finishAssistant();
                 appendUsage(params);
                 finishTask();
-                setStatus(AgentBundle.message("status.ready"));
+                applyTurnEnd(false);
                 break;
             case "chat/error": {
                 JsonObject error = params.has("error") && params.get("error").isJsonObject()
@@ -872,7 +877,7 @@ public final class ChatSessionPanel extends JPanel {
                 transcript.addErrorMessage(AgentBundle.message("ui.error.code", code) + " " + text);
                 offerTrust(code);
                 finishTask();
-                setStatus(AgentBundle.message("status.error"));
+                applyTurnEnd(true);
                 break;
             }
             default:
@@ -1264,7 +1269,7 @@ public final class ChatSessionPanel extends JPanel {
         transcript.addErrorMessage(AgentBundle.message("ui.error.prefix") + " " + text);
         offerTrust(error.has("code") ? error.get("code").getAsString() : "");
         finishTask();
-        setStatus(AgentBundle.message("status.error"));
+        applyTurnEnd(true);
     }
 
     // The workspace is restricted, so nothing that runs code or reads project assets is allowed.
@@ -1289,9 +1294,19 @@ public final class ChatSessionPanel extends JPanel {
             sendState = ExecutionState.IDLE;
         }
         withdrawInteractions();
-        // Nothing is running any more: a cancelled or failed call would otherwise leave the step
-        // group "running" forever, because its end event never arrives.
-        // 任务已结束：被取消或失败的调用不会再有结束事件，不清空就会让步骤组永远显示“执行中”。
+        // A cancelled or failed call never sends its end event, so its row would keep spinning.
+        // The record only proves we never heard back: the effect may already have landed, so the
+        // row becomes "unknown" rather than "cancelled", and the turn cannot report plain success.
+        // 被取消或失败的调用收不到结束事件，那一行会一直转圈。
+        // 记录只能证明我们没收到回音（副作用可能已落盘），所以标「结果未知」而不是「已取消」，
+        // 本轮也不能报成单纯成功。
+        unsettledCalls = 0;
+        for (Map.Entry<String, ToolTrace> entry : new ArrayList<>(toolTraces.entrySet())) {
+            ToolTrace trace = entry.getValue();
+            transcript.updateTool(entry.getKey(),
+                    trace.label + " · " + AgentBundle.message("step.unknown"), "unknown");
+            unsettledCalls++;
+        }
         toolTraces.clear();
         activeSteps = 0;
         transcript.setStepsRunning(false);
@@ -1309,6 +1324,26 @@ public final class ChatSessionPanel extends JPanel {
         // The ledger may have changed without a write sync (cancel, undo from another tab).
         // 账本可能在没有写入同步的情况下变了（取消、另一标签页撤销），这里再拉一次。
         refreshChanges();
+    }
+
+    // The visible verdict of a finished turn: calls that never reported back keep it from reading
+    // as plain success, and an error is never softened by whatever arrives later.
+    // 一轮结束后的可见结论：没有回报的调用会让它不能说成成功；出错的一轮不会被迟到的事件抹平。
+    private void applyTurnEnd(boolean failed) {
+        switch (TurnEnd.of(unsettledCalls, failed)) {
+            case ERROR:
+                setStatus(AgentBundle.message("status.error"));
+                if (unsettledCalls > 0) {
+                    transcript.addNotice(AgentBundle.message("ui.turnUnsettled", unsettledCalls));
+                }
+                break;
+            case ENDED_UNKNOWN:
+                setStatus(AgentBundle.message("status.turnEndedUnknown", unsettledCalls));
+                break;
+            default:
+                setStatus(AgentBundle.message("status.ready"));
+                break;
+        }
     }
 
     // ------------------------------------------------------------------ change review

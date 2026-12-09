@@ -89,14 +89,15 @@ test("没有调用 id 时开始行用本地键，无处归属的进度被丢弃"
   assert.equal(h.steps.length, 1);
 });
 
-test("任务收尾把仍未结束的调用标为已取消", () => {
+test("任务收尾把仍未结束的调用标为结果未知，而不是已取消", () => {
   const h = harness();
   notify(h.session, "chat/toolStart", { invocationId: "inv4", toolName: "write_file", args: { path: "b.txt" } });
-  h.session.settleTools();
+  // 没有 toolEnd 只证明没收到回音：副作用可能已落盘，所以不能断言“已取消”。
+  assert.equal(h.session.settleTools(), 1);
   const last = h.steps.at(-1);
   assert.equal(last.key, "inv4");
-  assert.equal(last.state, "cancelled");
-  assert.equal(last.text, "write_file · b.txt · 已取消");
+  assert.equal(last.state, "unknown");
+  assert.equal(last.text, "write_file · b.txt · 结果未知");
   assert.equal(h.session.toolTraces.size, 0);
 });
 
