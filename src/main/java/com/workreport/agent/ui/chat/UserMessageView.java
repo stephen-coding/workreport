@@ -61,6 +61,13 @@ public final class UserMessageView extends ChatRowView {
         return text.replace("\r\n", "\n").replace('\r', '\n');
     }
 
+    // The bubble text is what the user typed; the attachment caption is part of the same sentence.
+    // 气泡正文就是用户输入的内容；附件前缀是同一句话的一部分。
+    @Override
+    protected String accessibleText() {
+        return plain;
+    }
+
     // Solid accent in light themes, soft accent in dark ones: white-on-accent looks harsh on a
     // dark background, and the text colour is resolved live so a theme switch needs no rebuild.
     // 浅色主题用实底强调色，深色主题用半透明强调色（深底上白字太刺眼）；文字色实时解析。

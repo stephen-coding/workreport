@@ -4,6 +4,11 @@ import com.intellij.util.ui.JBUI;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import javax.accessibility.AccessibleAction;
+import javax.accessibility.AccessibleContext;
+import javax.accessibility.AccessibleRole;
+import javax.accessibility.AccessibleState;
+import javax.accessibility.AccessibleStateSet;
 import javax.swing.*;
 import java.awt.*;
 import java.awt.event.ActionEvent;
@@ -70,6 +75,10 @@ public final class UiButton extends JComponent {
         String next = value == null ? "" : value;
         if (!next.equals(text)) {
             text = next;
+            if (accessibleContext != null) {
+                accessibleContext.firePropertyChange(AccessibleContext.ACCESSIBLE_NAME_PROPERTY,
+                        null, next);
+            }
             revalidate();
             repaint();
         }
@@ -93,6 +102,12 @@ public final class UiButton extends JComponent {
             return;
         }
         selected = value;
+        if (accessibleContext != null) {
+            // A toggle that only repaints stays silent to assistive technology.
+            // 只重绘的开关对辅助技术是静默的。
+            accessibleContext.firePropertyChange(AccessibleContext.ACCESSIBLE_STATE_PROPERTY,
+                    null, value ? AccessibleState.SELECTED : null);
+        }
         repaint();
     }
 
@@ -340,5 +355,94 @@ public final class UiButton extends JComponent {
 
     public boolean isHoverActive() {
         return hovered;
+    }
+
+    // The button paints its own chrome, so assistive technology would otherwise see an unnamed
+    // component: expose the role, the label (text, or the tooltip for icon-only buttons), the
+    // toggle state and the click action explicitly.
+    // 按钮自绘外观，辅助技术默认只看到无名组件：这里显式给出角色、名称（图标按钮取提示文字）、
+    // 选中状态与点击动作。
+    @Override
+    public AccessibleContext getAccessibleContext() {
+        if (accessibleContext == null) {
+            accessibleContext = new AccessibleUiButton();
+        }
+        return accessibleContext;
+    }
+
+    protected class AccessibleUiButton extends AccessibleJComponent implements AccessibleAction {
+
+        @Override
+        public AccessibleRole getAccessibleRole() {
+            return AccessibleRole.PUSH_BUTTON;
+        }
+
+        @Override
+        public String getAccessibleName() {
+            String name = text.isEmpty() ? UiButton.this.getToolTipText() : text;
+            if (name != null && !name.isEmpty()) {
+                return name;
+            }
+            return super.getAccessibleName();
+        }
+
+        @Override
+        public String getAccessibleDescription() {
+            String tip = UiButton.this.getToolTipText();
+            // An icon-only button already gets its name from the tooltip; repeating it as the
+            // description makes a screen reader say the same sentence twice.
+            // 图标按钮的名称已经取自提示文字；再把它当描述会让读屏把同一句话念两遍。
+            if (text.isEmpty()) {
+                // AccessibleJComponent itself falls back to the tooltip, so "super" would repeat it.
+                // AccessibleJComponent 自身会用 tooltip 做描述，走 super 还是同一句。
+                return null;
+            }
+            if (tip == null || tip.equals(text)) {
+                return super.getAccessibleDescription();
+            }
+            return tip;
+        }
+
+        @Override
+        public AccessibleStateSet getAccessibleStateSet() {
+            AccessibleStateSet states = super.getAccessibleStateSet();
+            if (selected) {
+                states.add(AccessibleState.SELECTED);
+            }
+            if (pressed) {
+                states.add(AccessibleState.PRESSED);
+            }
+            return states;
+        }
+
+        @Override
+        public AccessibleAction getAccessibleAction() {
+            return isEnabled() ? this : null;
+        }
+
+        @Override
+        public int getAccessibleActionCount() {
+            return isEnabled() ? 1 : 0;
+        }
+
+        @Override
+        public String getAccessibleActionDescription(int index) {
+            // Only index 0 exists; another index must not be answered with a name.
+            // 只有 0 号动作；越界索引不能拿名称当答复。
+            if (index != 0) {
+                return null;
+            }
+            String name = getAccessibleName();
+            return name == null ? "" : name;
+        }
+
+        @Override
+        public boolean doAccessibleAction(int index) {
+            if (!isEnabled() || index != 0) {
+                return false;
+            }
+            doClick();
+            return true;
+        }
     }
 }

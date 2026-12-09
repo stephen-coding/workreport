@@ -33,11 +33,15 @@ test("界面语言为英文时切到英文表，否则保持中文", () => {
   assert.equal(strings.englishUi(), true);
   assert.equal(strings.t("status.ready"), "Ready");
   assert.equal(strings.t("changes.title", 3), "Pending changes 3");
+  assert.equal(strings.htmlLang(), "en");
 
   env.language = "zh-cn";
   assert.equal(strings.englishUi(), false);
   assert.equal(strings.t("status.ready"), "就绪");
   assert.equal(strings.t("changes.title", 3), "待处理变更 3");
+  // The document language must follow the spoken language, not the install locale.
+  // 文档语言要跟界面语言一致，而不是安装语言。
+  assert.equal(strings.htmlLang(), "zh");
 });
 
 test("没有 env 的宿主与旧测试回落到中文", () => {

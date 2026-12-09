@@ -4,6 +4,9 @@ import com.workreport.agent.AgentBundle;
 import com.workreport.agent.ui.design.UiMetrics;
 import com.workreport.agent.ui.design.UiTheme;
 
+import javax.accessibility.AccessibleAction;
+import javax.accessibility.AccessibleContext;
+import javax.accessibility.AccessibleRole;
 import javax.swing.*;
 import java.awt.*;
 import java.awt.event.ActionEvent;
@@ -21,9 +24,14 @@ import java.util.function.Consumer;
 // The agent pauses its turn until this card is answered, so the card has to be complete:
 // options, an optional "other" line the user types into, and a skip path that tells the
 // model to continue with assumptions instead of waiting for an answer that never comes.
+// The card may not take the keyboard on arrival: an Enter meant for the composer must not
+// submit a half-read question, and leaving the tree is not a refusal — the session controller
+// settles open questions when the turn actually ends.
 // Agent 就地向用户提问（``ask_user`` 工具）。
 // 提问期间 Core 的这一轮停在等待状态，所以卡片必须自己闭环：选项、可填写的「其它」，
 // 以及一条「跳过」——跳过会告诉模型带着假设继续，而不是干等一个不会来的回答。
+// 卡片不抢键盘：发给输入框的 Enter 不能变成提交半读的提问；离开组件树也不是回答，
+// 待答问题由会话控制器在本轮真正结束时处理。
 public final class AskCard extends ChatRowView {
 
     private static final int PAD_X = UiMetrics.scale(12);
@@ -153,6 +161,7 @@ public final class AskCard extends ChatRowView {
         }
         answered = true;
         contentChanged();
+        fireAccessibleTextChanged();
         if (answerHandler != null) {
             answerHandler.accept(answer);
         }
@@ -168,6 +177,7 @@ public final class AskCard extends ChatRowView {
         answer.skipped = true;
         answered = true;
         contentChanged();
+        fireAccessibleTextChanged();
         if (answerHandler != null) {
             answerHandler.accept(answer);
         }
@@ -182,26 +192,127 @@ public final class AskCard extends ChatRowView {
         answered = true;
         withdrawn = true;
         contentChanged();
+        fireAccessibleTextChanged();
     }
 
-    // Grab the keyboard when the card lands, unless the user is typing in the composer.
-    // 卡片出现时拿焦点，但用户正在输入框里打字时不抢。
+    // Questions, their options (with the current pick marked), and the answer state are what the
+    // reader must hear. The two decisions and every option are exposed as accessible actions, so a
+    // screen reader can answer without a mouse; once answered the card offers no action at all.
+    // 读屏要听到问题、选项（带当前勾选）与答复状态。选项与提交/跳过都作为可访问动作暴露，
+    // 读屏用户不必用鼠标；答复后卡片不再提供任何动作。
     @Override
-    public void addNotify() {
-        super.addNotify();
-        if (!answered) {
-            SwingUtilities.invokeLater(this::requestFocusInWindow);
+    protected String accessibleText() {
+        StringBuilder text = new StringBuilder(AgentBundle.message("ui.ask.title"));
+        for (Q q : questions) {
+            text.append('\n');
+            if (!q.header.isEmpty()) {
+                text.append(q.header).append("：");
+            }
+            text.append(q.text);
+            for (int i = 0; i < q.labels.size(); i++) {
+                text.append('\n').append(q.picked.contains(i) ? "✓ " : "- ").append(q.labels.get(i));
+                if (i < q.descriptions.size() && !q.descriptions.get(i).isEmpty()) {
+                    text.append(" — ").append(q.descriptions.get(i));
+                }
+            }
+            if (q.custom) {
+                text.append('\n').append(AgentBundle.message("ui.ask.custom"));
+                if (q.field != null && !q.field.getText().isBlank()) {
+                    text.append("：").append(q.field.getText().trim());
+                }
+            }
+        }
+        if (answered) {
+            text.append('\n').append(AgentBundle.message(
+                    withdrawn ? "ui.ask.withdrawn" : "ui.ask.answered"));
+        }
+        return text.toString();
+    }
+
+    @Override
+    public AccessibleContext getAccessibleContext() {
+        if (accessibleContext == null) {
+            accessibleContext = new AccessibleAsk();
+        }
+        return accessibleContext;
+    }
+
+    // One entry per option, one "other" row per question, then submit and skip.
+    // 每个选项一条、每题一条「其它」，最后是提交与跳过。
+    private List<AskAction> accessibleActions() {
+        List<AskAction> items = new ArrayList<>();
+        for (Q q : questions) {
+            for (int i = 0; i < q.labels.size(); i++) {
+                int choice = i;
+                String label = q.labels.get(i);
+                if (i < q.descriptions.size() && !q.descriptions.get(i).isEmpty()) {
+                    label = label + " — " + q.descriptions.get(i);
+                }
+                items.add(new AskAction(label, () -> {
+                    toggle(q, choice);
+                    fireAccessibleTextChanged();
+                }));
+            }
+            if (q.allowCustom) {
+                items.add(new AskAction(AgentBundle.message("ui.ask.custom"), () -> {
+                    toggleCustom(q);
+                    fireAccessibleTextChanged();
+                }));
+            }
+        }
+        items.add(new AskAction(AgentBundle.message("ui.ask.submit"), this::submit));
+        items.add(new AskAction(AgentBundle.message("ui.ask.skip"), this::skip));
+        return items;
+    }
+
+    private final class AccessibleAsk extends AccessibleChatRow implements AccessibleAction {
+
+        @Override
+        public AccessibleRole getAccessibleRole() {
+            return AccessibleRole.PANEL;
+        }
+
+        @Override
+        public AccessibleAction getAccessibleAction() {
+            return answered ? null : this;
+        }
+
+        @Override
+        public int getAccessibleActionCount() {
+            return answered ? 0 : accessibleActions().size();
+        }
+
+        @Override
+        public String getAccessibleActionDescription(int index) {
+            if (answered) {
+                return null;
+            }
+            List<AskAction> items = accessibleActions();
+            return index < 0 || index >= items.size() ? null : items.get(index).label;
+        }
+
+        @Override
+        public boolean doAccessibleAction(int index) {
+            if (answered) {
+                return false;
+            }
+            List<AskAction> items = accessibleActions();
+            if (index < 0 || index >= items.size()) {
+                return false;
+            }
+            items.get(index).run.run();
+            return true;
         }
     }
 
-    @Override
-    public void removeNotify() {
-        // Leaving the tree without an answer (session closed) must not strand the Core.
-        // 离开组件树时仍未答复（会话被关掉），不能让 Core 一直等。
-        if (!answered) {
-            skip();
+    private static final class AskAction {
+        private final String label;
+        private final Runnable run;
+
+        private AskAction(String label, Runnable run) {
+            this.label = label;
+            this.run = run;
         }
-        super.removeNotify();
     }
 
     // ---------------------------------------------------------------- layout
@@ -507,7 +618,11 @@ public final class AskCard extends ChatRowView {
         actions.put("ask-submit", new AbstractAction() {
             @Override
             public void actionPerformed(ActionEvent e) {
-                submit();
+                // Enter is an explicit key press on the card, but an empty form is not an answer.
+                // Enter 是用户对卡片的明确按键，但空表单不能当成回答提交。
+                if (hasAnswer()) {
+                    submit();
+                }
             }
         });
         actions.put("ask-skip", new AbstractAction() {
@@ -516,6 +631,20 @@ public final class AskCard extends ChatRowView {
                 skip();
             }
         });
+    }
+
+    // At least one option is picked or one "other" line holds text.
+    // 至少勾了一个选项或填了一行「其它」。
+    private boolean hasAnswer() {
+        for (Q q : questions) {
+            if (!q.picked.isEmpty()) {
+                return true;
+            }
+            if (q.custom && q.field != null && !q.field.getText().isBlank()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void installMouse() {

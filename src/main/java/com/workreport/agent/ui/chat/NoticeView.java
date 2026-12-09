@@ -73,6 +73,11 @@ public class NoticeView extends ChatRowView {
     }
 
     @Override
+    protected String accessibleText() {
+        return plain;
+    }
+
+    @Override
     public void removeNotify() {
         if (flash != null) {
             flash.stop();

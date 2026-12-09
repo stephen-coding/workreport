@@ -74,6 +74,14 @@ public final class AgentMessageView extends ChatRowView {
         return body.plainText();
     }
 
+    // The answer body is the row's accessible text; it is recomputed on request, not announced
+    // per streamed token, so a fast stream cannot flood the screen reader.
+    // 回答正文就是该行的可访问文本；按需重新计算，不随每个流式 token 播报，高速流不会淹没读屏。
+    @Override
+    protected String accessibleText() {
+        return body.plainText();
+    }
+
     // The blink timer only runs while a message is actually streaming.
     // 只在真正流式输出期间才启动闪烁定时器。
     public void setStreaming(boolean value) {

@@ -10,7 +10,12 @@ import com.workreport.agent.ui.design.UiTheme;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
+import javax.accessibility.AccessibleAction;
+import javax.accessibility.AccessibleContext;
+import javax.accessibility.AccessibleRole;
 import java.awt.*;
+import java.awt.event.ActionEvent;
+import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.geom.RoundRectangle2D;
@@ -92,6 +97,9 @@ public final class ChatView extends JPanel implements TranscriptView {
         scrollPane.getViewport().setOpaque(false);
         scrollPane.getVerticalScrollBar().setUnitIncrement(UiMetrics.scale(40));
         scrollPane.getVerticalScrollBar().addAdjustmentListener(event -> updatePill());
+        // The transcript is one named scroll region; every row inside exposes its own text.
+        // 对话区是一个带名称的滚动区域；内部每一行各自暴露可读文本。
+        scrollPane.getAccessibleContext().setAccessibleName(AgentBundle.message("ui.chat.transcript"));
 
         overlay = new Overlay();
         overlay.add(scrollPane);
@@ -352,8 +360,11 @@ public final class ChatView extends JPanel implements TranscriptView {
         runOnEdt(this::finishAssistantInternal);
     }
 
-    // Mount an interactive card at the tail (MCP confirmation) and hand it the keyboard.
-    // 在末尾挂一张可交互卡片（MCP 确认），并把键盘焦点交给它。
+    // Mount an interactive card at the tail (MCP confirmation or an open question). The card is a
+    // tab stop, but the keyboard stays where the user left it: focus is never pulled away from the
+    // composer, so an Enter meant for the message can never answer a card.
+    // 在末尾挂一张可交互卡片（MCP 确认或提问）。卡片可 Tab 到达，但键盘留在用户原处：
+    // 不把焦点从输入框抢走，本来要发给消息的 Enter 永不变成答复。
     @Override
     public boolean addCard(ChatRowView row) {
         runOnEdt(() -> {
@@ -361,7 +372,6 @@ public final class ChatView extends JPanel implements TranscriptView {
             breakSteps();
             appendRow(row);
             followTail();
-            SwingUtilities.invokeLater(row::requestFocusInWindow);
         });
         return true;
     }
@@ -703,11 +713,25 @@ public final class ChatView extends JPanel implements TranscriptView {
             setContentAreaFilled(false);
             setBorderPainted(false);
             setFocusPainted(false);
-            setFocusable(false);
+            // Keyboard users must reach the tail too: the pill is a tab stop with a name and an
+            // Enter/Space action, not a mouse-only overlay.
+            // 键盘用户也要能回到最新：胶囊是可聚焦控件，带名称并响应 Enter/空格，而不是只能点的浮层。
+            setFocusable(true);
             setOpaque(false);
             setBorder(BorderFactory.createEmptyBorder());
             setRolloverEnabled(true);
             setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+            getAccessibleContext().setAccessibleName(label());
+            // A plain JButton answers Space on its own; Enter is not part of the button model, so
+            // bind it here to keep the promised Enter/Space activation true.
+            // 普通 JButton 本身只响应空格；Enter 不在按钮模型里，这里补上，兑现 Enter/空格均可触发的说明。
+            getInputMap(WHEN_FOCUSED).put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0), "back-to-bottom");
+            getActionMap().put("back-to-bottom", new AbstractAction() {
+                @Override
+                public void actionPerformed(ActionEvent e) {
+                    doClick();
+                }
+            });
             addActionListener(event -> {
                 LOG.debug("back-to-bottom clicked");
                 // Lay out whatever changed since the last pass before measuring: reading the
@@ -748,6 +772,11 @@ public final class ChatView extends JPanel implements TranscriptView {
             String label = label();
             g2.drawString(label, (getWidth() - metrics.stringWidth(label)) / 2,
                     (getHeight() - metrics.getHeight()) / 2 + metrics.getAscent());
+            if (isFocusOwner()) {
+                g2.setColor(UiTheme.accentSoft(90));
+                g2.setStroke(new BasicStroke(2f));
+                g2.draw(new RoundRectangle2D.Float(1f, 1f, getWidth() - 2f, getHeight() - 2f, arc, arc));
+            }
             g2.dispose();
         }
     }
@@ -784,6 +813,17 @@ public final class ChatView extends JPanel implements TranscriptView {
                 }
             });
             setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+            // The reveal action was mouse-only; make the row a tab stop that Enter/Space can use.
+            // 展开更早原本只能点击；现在这一行可聚焦，Enter/空格也能触发。
+            setFocusable(true);
+            getInputMap(WHEN_FOCUSED).put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0), "reveal-earlier");
+            getInputMap(WHEN_FOCUSED).put(KeyStroke.getKeyStroke(KeyEvent.VK_SPACE, 0), "reveal-earlier");
+            getActionMap().put("reveal-earlier", new AbstractAction() {
+                @Override
+                public void actionPerformed(ActionEvent e) {
+                    onReveal.run();
+                }
+            });
         }
 
         void setHiddenCount(int count) {
@@ -791,12 +831,61 @@ public final class ChatView extends JPanel implements TranscriptView {
                 return;
             }
             hiddenCount = count;
+            getAccessibleContext().setAccessibleName(label());
             revalidate();
             repaint();
         }
 
         private String label() {
             return AgentBundle.message("ui.chat.showEarlier", hiddenCount);
+        }
+
+        @Override
+        protected String accessibleText() {
+            return label();
+        }
+
+        // Keyboard users can already reveal with Enter/Space; assistive technology must see a
+        // button too, otherwise the row reads as static text and its action is undiscoverable.
+        // 键盘用户已能用 Enter/空格展开；辅助技术也要看到按钮，否则这一行只是一句静态文字。
+        @Override
+        public AccessibleContext getAccessibleContext() {
+            if (accessibleContext == null) {
+                accessibleContext = new AccessibleMoreView();
+            }
+            return accessibleContext;
+        }
+
+        private final class AccessibleMoreView extends AccessibleChatRow implements AccessibleAction {
+
+            @Override
+            public AccessibleRole getAccessibleRole() {
+                return AccessibleRole.PUSH_BUTTON;
+            }
+
+            @Override
+            public AccessibleAction getAccessibleAction() {
+                return this;
+            }
+
+            @Override
+            public int getAccessibleActionCount() {
+                return 1;
+            }
+
+            @Override
+            public String getAccessibleActionDescription(int index) {
+                return index == 0 ? label() : null;
+            }
+
+            @Override
+            public boolean doAccessibleAction(int index) {
+                if (index != 0) {
+                    return false;
+                }
+                onReveal.run();
+                return true;
+            }
         }
 
         @Override
@@ -808,13 +897,19 @@ public final class ChatView extends JPanel implements TranscriptView {
         protected void paintBlock(Graphics2D g2, int width, int height) {
             int chevron = UiMetrics.scale(12);
             Rectangle box = new Rectangle(UiMetrics.scale(4), (height - chevron) / 2, chevron, chevron);
-            UiIcons.paintChevron(g2, box, hovered ? UiTheme.ACCENT : UiTheme.muted(), false);
+            UiIcons.paintChevron(g2, box, hovered || isFocusOwner() ? UiTheme.ACCENT : UiTheme.muted(), false);
             Font font = UiTheme.small();
             FontMetrics metrics = UiMetrics.metrics(font);
             g2.setFont(font);
-            g2.setColor(hovered ? UiTheme.ACCENT : UiTheme.muted());
+            g2.setColor(hovered || isFocusOwner() ? UiTheme.ACCENT : UiTheme.muted());
             g2.drawString(label(), UiMetrics.scale(4) + chevron + UiMetrics.scale(6),
                     (height - metrics.getHeight()) / 2 + metrics.getAscent());
+            if (isFocusOwner()) {
+                g2.setColor(UiTheme.accentSoft(90));
+                g2.setStroke(new BasicStroke(2f));
+                g2.draw(new RoundRectangle2D.Float(1f, 1f, width - 2f, height - 2f,
+                        UiMetrics.radiusChip(), UiMetrics.radiusChip()));
+            }
         }
     }
 }

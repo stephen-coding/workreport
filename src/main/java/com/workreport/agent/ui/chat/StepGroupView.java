@@ -153,6 +153,13 @@ public final class StepGroupView extends ChatRowView {
         return out.toString();
     }
 
+    // Every step line is a readable sentence; the collapsed header alone would hide the timeline.
+    // 每条步骤都是一句可读文本；只有折叠标题会把时间线藏起来。
+    @Override
+    protected String accessibleText() {
+        return plainText();
+    }
+
     // Action text plus its localized state; technical tool names stay in the text itself.
     // 动作文字加本地化状态；技术工具名保留在文字里。
     private static String line(Step step) {

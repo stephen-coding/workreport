@@ -1668,24 +1668,25 @@ public final class ChatSessionPanel extends JPanel {
     }
 
     // Cancel the running task (if any) and release UI resources when the tab closes.
+    // Closing is a real decision point, so it is settled here, by the controller: confirmations
+    // are denied and questions skipped before the task is cancelled. Unmounting the components
+    // themselves never answers anything.
     // 关闭标签时取消仍在跑的任务并释放界面资源。
+    // 关闭是真正的决定点，由控制器统一结清：确认按拒绝、提问按跳过，然后取消任务；
+    // 组件卸载本身不作答。
     public void dispose() {
         LOG.info("dispose session " + sessionId + " task=" + currentTaskId);
         synchronized (taskLock) { disposed = true; }
-        onStop("dispose");
-        metaTicker.stop();
-        // Never leave a Core confirmation unanswered when the tab goes away.
-        // 标签关闭时不能把 Core 的确认请求悬空:统一按拒绝回传。
         for (ToolCallCard card : new ArrayList<>(pendingConfirms.values())) {
             card.decide(false);
         }
         pendingConfirms.clear();
-        // A question is never left hanging either: skipping lets the Core finish the turn.
-        // 提问也不能悬空：按「跳过」回传，Core 才能把这轮跑完。
         for (AskCard card : new ArrayList<>(pendingAsks.values())) {
             card.skip();
         }
         pendingAsks.clear();
+        onStop("dispose");
+        metaTicker.stop();
         transcript.dispose();
     }
 }

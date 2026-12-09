@@ -3,7 +3,7 @@
 
 import * as vscode from "vscode";
 import type { ReviewSummary } from "./changes/summary";
-import { strings, t } from "./strings";
+import { htmlLang, strings, t } from "./strings";
 
 type MessageHandler = (text: string) => void;
 type StopHandler = () => void;
@@ -469,7 +469,7 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     // 静态标签用 t()；动态行则把整张表注入页面一次。
     const labels = JSON.stringify(strings());
     return `<!DOCTYPE html>
-<html lang="zh">
+<html lang="${htmlLang()}">
 <head>
 <meta charset="UTF-8" />
 <meta http-equiv="Content-Security-Policy"
@@ -575,6 +575,11 @@ export class ChatPanel implements vscode.WebviewViewProvider {
   button { background: var(--vscode-button-background); color: var(--vscode-button-foreground);
            border: none; padding: 4px 10px; cursor: pointer; }
   button:disabled { opacity: .5; cursor: default; }
+  /* Honour the platform's reduced-motion preference; motion is never the only feedback. */
+  /* 跟随平台「减少动画」偏好：动效从不承担唯一反馈。 */
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+  }
 </style>
 </head>
 <body>
@@ -592,10 +597,10 @@ export class ChatPanel implements vscode.WebviewViewProvider {
   </div>
   <div id="memory" hidden></div>
   <div id="todos" hidden></div>
-  <div id="log"></div>
+  <div id="log" role="region" aria-label="${t("a11y.transcript")}"></div>
   <div id="changes" hidden></div>
-  <div id="status">${t("status.starting")}</div>
-  <textarea id="input" placeholder="${t("input.placeholder")}"></textarea>
+  <div id="status" role="status" aria-live="polite" aria-atomic="true">${t("status.starting")}</div>
+  <textarea id="input" aria-label="${t("input.placeholder")}" placeholder="${t("input.placeholder")}"></textarea>
   <div id="row">
     <button id="editMode" class="on">${t("editMode.after")}</button>
     <span id="spacer"></span>
@@ -1360,6 +1365,10 @@ export class ChatPanel implements vscode.WebviewViewProvider {
         if (confirmCards.has(message.id)) break;
         const card = document.createElement("div");
         card.className = "confirm";
+        card.setAttribute("role", "group");
+        // The visible title names the group; repeating it as aria-label makes a screen reader
+        // announce the same sentence twice.
+        // 可见标题已经是这个分组的名字；再设同文 aria-label 会被读两遍。
         // The title separates the team pre-review card from MCP confirmations.
         // 标题用来区分团队预审卡与 MCP 确认卡。
         if (message.title) {

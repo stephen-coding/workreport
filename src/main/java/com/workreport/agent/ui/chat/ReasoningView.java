@@ -113,6 +113,14 @@ public final class ReasoningView extends ChatRowView {
         return label.toString();
     }
 
+    // Reasoning is not read out wholesale: the header states that a thinking block exists, and
+    // the body stays available by expanding or copying instead of being pushed into the answer.
+    // 思考过程不整段朗读：标题说明有思考块，正文靠展开或复制取得，不被推进回答正文。
+    @Override
+    protected String accessibleText() {
+        return headerLabel();
+    }
+
     @Override
     protected int contentWidth(int maxWidth) {
         return maxWidth;

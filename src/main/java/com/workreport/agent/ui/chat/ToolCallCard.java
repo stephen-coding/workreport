@@ -4,6 +4,9 @@ import com.workreport.agent.AgentBundle;
 import com.workreport.agent.ui.design.UiMetrics;
 import com.workreport.agent.ui.design.UiTheme;
 
+import javax.accessibility.AccessibleAction;
+import javax.accessibility.AccessibleContext;
+import javax.accessibility.AccessibleRole;
 import javax.swing.*;
 import java.awt.*;
 import java.awt.event.ActionEvent;
@@ -21,7 +24,8 @@ import java.util.function.Consumer;
 // The team pre-approval checkpoint reuses the card with its own title/copy and a taller body,
 // because it carries a plan plus the first diff rather than one JSON argument block.
 // 就地确认 Core 发起的敏感操作（MCP 工具调用）。
-// 卡片留在对话区里，调用前的上下文不被遮挡，Enter 允许 / Esc 拒绝，键盘即可答复。
+// 卡片留在对话区里，调用前的上下文不被遮挡。
+// 卡片不抢输入焦点：←/→ 选中按钮，Enter 只作用于已选中的那个，Esc 拒绝。
 // 团队预审检查点复用本卡片，只替换标题/说明并把正文放高：它要展示计划与首个 diff。
 public final class ToolCallCard extends ChatRowView {
 
@@ -31,10 +35,20 @@ public final class ToolCallCard extends ChatRowView {
     private final String titleKey;
     private final String descKey;
     private final String argsLabelKey;
+    private final String allowKey;
+    private final String rejectKey;
 
     // Arguments are shown as a short pre: enough to recognise the call, never a wall of JSON.
+    // Clicking the block expands the full payload; a truncated summary never hides it for good.
     // 参数只展示前几行：够认出这次调用了什么，又不至于把对话区铺满 JSON。
+    // 点击参数区展开完整内容：摘要截断不等于看不到全文。
     private final int maxArgLines;
+    private boolean argsExpanded;
+    private boolean layoutExpanded;
+
+    // Which button the user has explicitly selected; 0 means none, so Enter decides nothing.
+    // 用户显式选中的按钮；0 表示未选，此时 Enter 不作决定。
+    private int focusButton;
 
     private final int padX = UiMetrics.scale(12);
     private final int padY = UiMetrics.scale(10);
@@ -59,18 +73,20 @@ public final class ToolCallCard extends ChatRowView {
 
     public ToolCallCard(String server, String tool, String args) {
         this(server, tool, args, "ui.confirm.title", "ui.confirm.desc",
-                "ui.confirm.args", 4, "ui.confirm.tip");
+                "ui.confirm.args", 4, "ui.confirm.tip", "ui.confirm.allow", "ui.confirm.reject");
     }
 
     // Team pre-approval: plan + files + first diff, then one "allow" that unlocks the phase.
     // 团队预审：计划 + 文件 + 首个 diff，允许后本阶段的写操作不再逐次确认。
     public static ToolCallCard preapprove(String team, String detail) {
         return new ToolCallCard(team, "", detail, "ui.preapprove.title", "ui.preapprove.desc",
-                "ui.preapprove.args", 14, "ui.preapprove.tip");
+                "ui.preapprove.args", 14, "ui.preapprove.tip",
+                "ui.preapprove.allow", "ui.preapprove.reject");
     }
 
     private ToolCallCard(String server, String tool, String args, String titleKey, String descKey,
-                         String argsLabelKey, int maxArgLines, String tipKey) {
+                         String argsLabelKey, int maxArgLines, String tipKey,
+                         String allowKey, String rejectKey) {
         super(1d, false);
         this.server = server == null || server.isBlank() ? "MCP" : server;
         this.tool = tool == null ? "" : tool;
@@ -78,6 +94,8 @@ public final class ToolCallCard extends ChatRowView {
         this.titleKey = titleKey;
         this.descKey = descKey;
         this.argsLabelKey = argsLabelKey;
+        this.allowKey = allowKey;
+        this.rejectKey = rejectKey;
         this.maxArgLines = maxArgLines;
         setOpaque(false);
         setFocusable(true);
@@ -97,6 +115,9 @@ public final class ToolCallCard extends ChatRowView {
         withdrawn = true;
         decision = false;
         contentChanged();
+        // The card now states a different answer; only tell AT once, not per repaint.
+        // 卡片结论变了：只向辅助技术发一次通知，不在每次重绘都发。
+        fireAccessibleTextChanged();
     }
 
     public boolean isDecided() {
@@ -111,29 +132,85 @@ public final class ToolCallCard extends ChatRowView {
         }
         decision = approved;
         contentChanged();
+        fireAccessibleTextChanged();
         if (decisionHandler != null) {
             decisionHandler.accept(approved);
         }
     }
 
-    // Grab the keyboard as soon as the card lands, so Enter/Esc work without a click first.
-    // 卡片出现的瞬间拿到焦点，Enter/Esc 不必先点一下。
+    // The card may not take the keyboard on arrival: the composer keeps the user's caret, and an
+    // Enter meant for the message must never approve a deletion. Focus comes only from Tab/click,
+    // and leaving the tree (new session, tab switch, re-render) is not a refusal: the session
+    // controller settles pending confirmations when the turn actually ends.
+    // 卡片出现时不抢键盘：输入框保留光标，本来要发给消息的 Enter 不能变成批准；
+    // 焦点只来自 Tab 或点击。离开组件树（新建会话、切标签、重绘）也不是拒绝，
+    // 待确认由会话控制器在本轮真正结束时处理。
+
+    // The card is one spoken sentence: who asks, what it will do, the payload, and the state of
+    // the answer. Its two decisions are exposed as accessible actions, so a screen reader can
+    // answer without hunting for custom-painted buttons. Once answered, the sentence shrinks to
+    // the verdict: re-announcing the whole payload is not how a change of state is reported.
+    // 卡片是一句可朗读的话：谁在请求、会做什么、参数全文、以及当前答复状态。
+    // 允许/拒绝作为可访问动作暴露，读屏用户不必去找自绘按钮。
+    // 答复后句子收缩为结论：重新朗读整段参数不是报告状态变化的方式。
     @Override
-    public void addNotify() {
-        super.addNotify();
+    protected String accessibleText() {
+        String head = AgentBundle.message(titleKey) + "\n"
+                + AgentBundle.message(descKey, server, tool);
         if (decision == null) {
-            SwingUtilities.invokeLater(this::requestFocusInWindow);
+            return head + "\n" + AgentBundle.message(argsLabelKey) + "\n" + args + "\n"
+                    + AgentBundle.message("ui.confirm.keys");
         }
+        return head + "\n" + AgentBundle.message(withdrawn ? "ui.ask.withdrawn"
+                : decision ? "ui.confirm.allowed" : "ui.confirm.rejected");
     }
 
     @Override
-    public void removeNotify() {
-        // Leaving the tree without an answer must not strand the Core's pending confirmation.
-        // 离开组件树时若还没答复，必须给出结论，不能让 Core 一直等。
-        if (decision == null) {
-            decide(false);
+    public AccessibleContext getAccessibleContext() {
+        if (accessibleContext == null) {
+            accessibleContext = new AccessibleConfirmation();
         }
-        super.removeNotify();
+        return accessibleContext;
+    }
+
+    private final class AccessibleConfirmation extends AccessibleJComponent implements AccessibleAction {
+
+        @Override
+        public AccessibleRole getAccessibleRole() {
+            return AccessibleRole.PANEL;
+        }
+
+        @Override
+        public String getAccessibleName() {
+            return accessibleText();
+        }
+
+        @Override
+        public AccessibleAction getAccessibleAction() {
+            return decision == null ? this : null;
+        }
+
+        @Override
+        public int getAccessibleActionCount() {
+            return decision == null ? 2 : 0;
+        }
+
+        @Override
+        public String getAccessibleActionDescription(int index) {
+            if (index < 0 || index > 1) {
+                return null;
+            }
+            return AgentBundle.message(index == 0 ? allowKey : rejectKey);
+        }
+
+        @Override
+        public boolean doAccessibleAction(int index) {
+            if (decision != null || index < 0 || index > 1) {
+                return false;
+            }
+            decide(index == 0);
+            return true;
+        }
     }
 
     // ---------------------------------------------------------------- layout
@@ -143,14 +220,16 @@ public final class ToolCallCard extends ChatRowView {
     }
 
     private void ensureLayout(int width) {
-        if (width == layoutWidth && !descLines.isEmpty()) {
+        if (width == layoutWidth && layoutExpanded == argsExpanded && !descLines.isEmpty()) {
             return;
         }
         layoutWidth = width;
+        layoutExpanded = argsExpanded;
         int inner = innerWidth(width);
         descLines = wrap(AgentBundle.message(descKey, server, tool),
                 UiMetrics.metrics(UiTheme.font()), inner);
-        argLines = clipArgs(wrap(args, UiMetrics.metrics(UiTheme.mono()), inner - UiMetrics.scale(12)));
+        List<String> all = wrap(args, UiMetrics.metrics(UiTheme.mono()), inner - UiMetrics.scale(12));
+        argLines = argsExpanded ? all : clipArgs(all);
     }
 
     private List<String> clipArgs(List<String> raw) {
@@ -158,7 +237,11 @@ public final class ToolCallCard extends ChatRowView {
             return raw;
         }
         List<String> clipped = new ArrayList<>(raw.subList(0, maxArgLines));
-        clipped.set(maxArgLines - 1, clipped.get(maxArgLines - 1) + " …");
+        // The clipped line names the affordance instead of a bare ellipsis: a wall of JSON may
+        // still be inspected, just not by default.
+        // 截断行直接说明可展开，而不是只给一个省略号：完整 JSON 仍可查看，只是不默认铺满。
+        clipped.set(maxArgLines - 1, clipped.get(maxArgLines - 1) + "  "
+                + AgentBundle.message("ui.confirm.args.expand"));
         return clipped;
     }
 
@@ -183,8 +266,8 @@ public final class ToolCallCard extends ChatRowView {
 
         // Buttons sit bottom-right; the key hint occupies the left of the same line.
         // 按钮固定在右下角，同一行的左边放键盘提示。
-        int allowWidth = smallMetrics.stringWidth(AgentBundle.message("ui.confirm.allow")) + UiMetrics.scale(24);
-        int rejectWidth = smallMetrics.stringWidth(AgentBundle.message("ui.confirm.reject")) + UiMetrics.scale(20);
+        int allowWidth = smallMetrics.stringWidth(AgentBundle.message(allowKey)) + UiMetrics.scale(24);
+        int rejectWidth = smallMetrics.stringWidth(AgentBundle.message(rejectKey)) + UiMetrics.scale(20);
         int rowTop = height - padY - buttonHeight;
         allowArea.setBounds(width - padX - allowWidth, rowTop, allowWidth, buttonHeight);
         rejectArea.setBounds(allowArea.x - UiMetrics.xs() - rejectWidth, rowTop, rejectWidth, buttonHeight);
@@ -303,11 +386,16 @@ public final class ToolCallCard extends ChatRowView {
         int hintBaseline = rejectArea.y + (buttonHeight - metrics.getHeight()) / 2 + metrics.getAscent();
         g2.drawString(AgentBundle.message("ui.confirm.keys"), padX, hintBaseline);
 
-        paintButton(g2, rejectArea, AgentBundle.message("ui.confirm.reject"), false, hoverButton == 2);
-        paintButton(g2, allowArea, AgentBundle.message("ui.confirm.allow"), true, hoverButton == 1);
+        // The selected button carries a focus ring; nothing is selected until the user says so.
+        // 选中的按钮画一圈焦点环；用户未选择前没有任何按钮是默认项。
+        paintButton(g2, rejectArea, AgentBundle.message(rejectKey), false,
+                hoverButton == 2, focusButton == 2);
+        paintButton(g2, allowArea, AgentBundle.message(allowKey), true,
+                hoverButton == 1, focusButton == 1);
     }
 
-    private void paintButton(Graphics2D g2, Rectangle area, String label, boolean primary, boolean hovered) {
+    private void paintButton(Graphics2D g2, Rectangle area, String label, boolean primary,
+                             boolean hovered, boolean focused) {
         int arc = UiMetrics.radiusButton();
         if (primary) {
             g2.setColor(UiTheme.ACCENT);
@@ -319,12 +407,18 @@ public final class ToolCallCard extends ChatRowView {
                 g2.fill(new RoundRectangle2D.Float(area.x, area.y, area.width, area.height, arc, arc));
             }
         } else {
-            g2.setColor(hovered ? UiTheme.HOVER : UiTheme.SUBTLE);
+            g2.setColor(hovered || focused ? UiTheme.HOVER : UiTheme.SUBTLE);
             g2.fill(new RoundRectangle2D.Float(area.x, area.y, area.width, area.height, arc, arc));
             g2.setColor(UiTheme.BORDER);
             g2.setStroke(new BasicStroke(1f));
             g2.draw(new RoundRectangle2D.Float(area.x + 0.5f, area.y + 0.5f,
                     area.width - 1f, area.height - 1f, arc, arc));
+        }
+        if (focused) {
+            g2.setColor(UiTheme.text());
+            g2.setStroke(new BasicStroke(2f));
+            g2.draw(new RoundRectangle2D.Float(area.x + 1f, area.y + 1f,
+                    area.width - 2f, area.height - 2f, arc, arc));
         }
         Font font = UiTheme.small();
         FontMetrics metrics = UiMetrics.metrics(font);
@@ -336,15 +430,50 @@ public final class ToolCallCard extends ChatRowView {
 
     // ---------------------------------------------------------------- interaction
 
+    private void setArgsExpanded(boolean expanded) {
+        if (argsExpanded == expanded) {
+            return;
+        }
+        argsExpanded = expanded;
+        // Layout and height both depend on the expanded state, so the row re-measures.
+        // 展开状态同时影响折行与高度，整行要重新测量。
+        layoutWidth = -1;
+        contentChanged();
+    }
+
     private void installKeys() {
         InputMap keys = getInputMap(WHEN_FOCUSED);
         ActionMap actions = getActionMap();
-        keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0), "confirm-allow");
+        // Arrow keys only select; Enter and Space then act on the selected button. Tab keeps its
+        // focus-traversal meaning, so the card is a tab stop, never a keyboard trap, and an Enter
+        // aimed at the composer can never approve a call it never meant.
+        // 方向键只负责选中；Enter 与空格只作用于已选中的按钮。Tab 保留焦点遍历含义：
+        // 卡片是普通 Tab 站点而非焦点陷阱；发给输入框的 Enter 永不变成批准。
+        keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_RIGHT, 0), "confirm-next");
+        keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_LEFT, 0), "confirm-prev");
+        keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0), "confirm-selected");
+        keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_SPACE, 0), "confirm-selected");
         keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), "confirm-deny");
-        actions.put("confirm-allow", new AbstractAction() {
+        actions.put("confirm-next", new AbstractAction() {
             @Override
             public void actionPerformed(ActionEvent e) {
-                decide(true);
+                selectButton(focusButton == 2 ? 1 : 2);
+            }
+        });
+        actions.put("confirm-prev", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                selectButton(focusButton == 1 ? 2 : 1);
+            }
+        });
+        actions.put("confirm-selected", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                if (focusButton == 1) {
+                    decide(true);
+                } else if (focusButton == 2) {
+                    decide(false);
+                }
             }
         });
         actions.put("confirm-deny", new AbstractAction() {
@@ -353,6 +482,14 @@ public final class ToolCallCard extends ChatRowView {
                 decide(false);
             }
         });
+    }
+
+    private void selectButton(int button) {
+        if (decision != null || focusButton == button) {
+            return;
+        }
+        focusButton = button;
+        repaint();
     }
 
     private void installMouse() {
@@ -383,7 +520,11 @@ public final class ToolCallCard extends ChatRowView {
                 if (decision != null || !SwingUtilities.isLeftMouseButton(e)) {
                     return;
                 }
-                if (allowArea.contains(e.getPoint())) {
+                if (argsArea.contains(e.getPoint())) {
+                    // Expanding is a read action: it never answers the confirmation.
+                    // 展开只是查看，绝不代替确认。
+                    setArgsExpanded(!argsExpanded);
+                } else if (allowArea.contains(e.getPoint())) {
                     decide(true);
                 } else if (rejectArea.contains(e.getPoint())) {
                     decide(false);

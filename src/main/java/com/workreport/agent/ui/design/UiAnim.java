@@ -1,5 +1,8 @@
 package com.workreport.agent.ui.design;
 
+import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.openapi.util.registry.Registry;
+
 import javax.swing.*;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -33,13 +36,20 @@ public final class UiAnim {
     private static Timer timer;
 
     // Animate a 0..1 progress value with ease-out easing. Steps run on the EDT.
+    // When the IDE's animation switch is off (Settings | Appearance), the sequence jumps straight
+    // to its end state: motion is decoration, never the only feedback.
     // 以 ease-out 曲线驱动 0~1 的进度回调，回调在 EDT 上执行。
+    // IDE 关闭动画时（设置 | 外观），序列直接跳到终态：动效只是装饰，从不承担唯一反馈。
     public static void animate(int durationMs, Consumer<Float> step) {
         if (step == null) {
             return;
         }
         if (!SwingUtilities.isEventDispatchThread()) {
             SwingUtilities.invokeLater(() -> animate(durationMs, step));
+            return;
+        }
+        if (reduceMotion()) {
+            step.accept(1f);
             return;
         }
         ACTIVE.add(new Anim(durationMs, step));
@@ -50,6 +60,12 @@ public final class UiAnim {
         if (!timer.isRunning()) {
             timer.start();
         }
+    }
+
+    // Application is null in unit tests and in tooling without a platform: animate normally there.
+    // 单元测试或无平台环境里 application 为空：按正常动画处理。
+    private static boolean reduceMotion() {
+        return ApplicationManager.getApplication() != null && Registry.is("ide.animation.disable");
     }
 
     // Convenience for hover fades: `target` 0 or 1, and the setter receives the blended value.

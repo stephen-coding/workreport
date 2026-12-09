@@ -14,6 +14,7 @@ const ZH: Record<string, string> = {
   "bar.team": "团队",
   "team.none": "不启用",
   "input.placeholder": "描述你的任务，例如：帮我解释当前文件的登录流程",
+  "a11y.transcript": "对话内容",
   "editMode.after": "写入后审阅",
   "editMode.before": "写入前预览",
   "editMode.compat": "Core 不支持变更摘要，已按写入前预览执行",
@@ -139,6 +140,7 @@ const EN: Record<string, string> = {
   "bar.team": "Team",
   "team.none": "Off",
   "input.placeholder": "Describe your task, e.g. explain the login flow of the current file",
+  "a11y.transcript": "Conversation",
   "editMode.after": "Review after write",
   "editMode.before": "Preview before write",
   "editMode.compat": "This Core has no change ledger; running in preview before write",
@@ -267,6 +269,12 @@ export function englishUi(): boolean {
 // 整张表交给 webview：页面里只用一个注入对象，不再散落字面量。
 export function strings(): Record<string, string> {
   return englishUi() ? EN : ZH;
+}
+
+// The document language must match the spoken language, not the IDE install locale.
+// 文档语言必须与界面语言一致，而不是 IDE 安装语言。
+export function htmlLang(): string {
+  return englishUi() ? "en" : "zh";
 }
 
 // {0}, {1} placeholders keep the keys readable next to IntelliJ's MessageFormat entries.
