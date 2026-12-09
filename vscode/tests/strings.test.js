@@ -55,3 +55,14 @@ test("占位符缺失时保留原文而不是输出 undefined", () => {
   env.language = "zh-cn";
   assert.equal(strings.t("status.teamOn"), "已启用团队：{0}");
 });
+
+// "All" must say how many files it covers; a bare "keep all" hides the scope.
+// 「全部」必须写明覆盖多少个文件；光写「全部保留」看不出范围。
+test("全部按钮带目标数量", () => {
+  env.language = "zh-cn";
+  assert.equal(strings.t("changes.keepAll.count", 3), "全部保留（3）");
+  assert.equal(strings.t("changes.undoAll.count", 2), "全部撤销（2）");
+  env.language = "en-US";
+  assert.equal(strings.t("changes.keepAll.count", 3), "Keep all (3)");
+  env.language = "zh-cn";
+});

@@ -14,11 +14,13 @@ Module._load = function(name, ...args) {
   return load.call(this, name, ...args);
 };
 const { CoreSession } = require("../out/session");
+const { t } = require("../out/strings");
 Module._load = load;
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 function harness(options = {}) {
-  const frames = [], notices = [], states = [], session = Object.create(CoreSession.prototype);
+  const frames = [], notices = [], states = [], gates = [], statuses = [];
+  const session = Object.create(CoreSession.prototype);
   let alive = true;
   const connection = { isAlive: () => alive, coreHello: async () => ({ capabilities: options.legacy ? [] : ["change-review-v1"] }),
     notify: (method, params) => frames.push({ method, params }),
@@ -34,12 +36,15 @@ function harness(options = {}) {
     ensureStarted: async () => {}, connected: async () => connection,
     toolRunner: { reviewSummary: options.source ?? (async () => value), hasPending: () => false, cancel: () => {},
       setEditReview: () => {}, changeDiff: async () => ({}), reviewChanges: async () => ({ succeeded: 0, conflicts: 0, failed: 0, items: [] }) },
-    panel: { appendSystem: text => notices.push(text), setBusy: busy => states.push(busy), appendUser: () => {}, setStatus: () => {},
+    panel: { appendSystem: text => notices.push(text), setBusy: busy => states.push(busy), appendUser: () => {}, setStatus: text => statuses.push(text),
       finishMessage: () => {}, withdrawConfirm: () => {}, showHistory: () => {},
-      setChanges: () => {}, setChangeBusy: () => {}, setEditMode: () => {}, setStep: () => {},
+      setChanges: (summary, canAct, lock) => gates.push({ canAct, lock }),
+      setChangeGate: (canAct, lock) => gates.push({ canAct, lock }),
+      setChangeBusy: () => {}, setEditMode: () => {}, setStep: () => {},
       showAsk: () => {}, withdrawAsk: () => {}, appendReasoning: () => {} },
   });
-  return { session, connection, frames, notices, states, value, disconnect: () => { alive = false; } };
+  return { session, connection, frames, notices, states, gates, statuses, value,
+    disconnect: () => { alive = false; } };
 }
 
 test("真实会话发送先同步摘要，启动携带已确认版本", async () => {
@@ -87,4 +92,44 @@ test("同步期间开始新任务时再次检查忙态，不删除正在运行�
   const deleting = h.session.deleteSession("s"); await tick(); h.session.sendState = "starting";
   held.resolve(h.value); await deleting;
   assert.ok(!h.frames.some(f => f.method === "session/delete"));
+});
+
+// The strip must never show a dead Keep/Undo without saying why; the reason is one rule shared
+// with the IntelliJ ledger gate, not a second copy of the conditions.
+// 变更条不能出现没有原因的死按钮；原因与 IntelliJ 的账本门是同一条规则，不是另一套条件。
+test("账本动作在执行、停止、待核对与提交审阅期间关闭并写明原因", async () => {
+  const cases = [
+    ["starting", "changes.locked.starting"],
+    ["running", "changes.locked.running"],
+    ["stopping", "changes.locked.stopping"],
+  ];
+  for (const [state, key] of cases) {
+    const h = harness(); h.session.sendState = state;
+    await h.session.refreshChanges();
+    assert.deepEqual(h.gates.at(-1), { canAct: false, lock: t(key) }, state);
+  }
+
+  const deciding = harness();
+  deciding.session.reviewPending = true;
+  await deciding.session.refreshChanges();
+  assert.deepEqual(deciding.gates.at(-1), { canAct: false, lock: t("changes.locked.deciding") });
+
+  const pendingCall = harness();
+  pendingCall.session.toolRunner.hasPending = () => true;
+  await pendingCall.session.refreshChanges();
+  assert.deepEqual(pendingCall.gates.at(-1), { canAct: false, lock: t("changes.locked.pending") });
+
+  const idle = harness();
+  await idle.session.refreshChanges();
+  assert.deepEqual(idle.gates.at(-1), { canAct: true, lock: "" });
+});
+
+test("运行期提交账本动作不再到达 Core，而是说明原因", async () => {
+  const h = harness();
+  let called = false;
+  h.session.toolRunner.reviewChanges = async () => { called = true; return { succeeded: 0, conflicts: 0, failed: 0, items: [] }; };
+  h.session.sendState = "running";
+  await h.session.reviewChange("keep", "c1");
+  assert.equal(called, false);
+  assert.equal(h.statuses.at(-1), t("changes.locked.running"));
 });

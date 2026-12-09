@@ -34,6 +34,8 @@ import com.workreport.agent.ui.chat.BlockListLayout;
 import com.workreport.agent.ui.chat.ToolCallCard;
 import com.workreport.agent.ui.design.UiMetrics;
 import com.workreport.agent.ui.design.UiTheme;
+import com.workreport.agent.ui.state.ExecutionState;
+import com.workreport.agent.ui.state.LedgerGuard;
 import com.workreport.plugin.settings.ModelProfile;
 import com.workreport.plugin.settings.ModelProfiles;
 import com.workreport.plugin.settings.ReportSettingsState;
@@ -92,9 +94,10 @@ public final class ChatSessionPanel extends JPanel {
     private final ChatComposer composer;
 
     private volatile String currentTaskId;
-    private enum SendState { IDLE, STARTING, RUNNING, STOPPING }
     private final Object taskLock = new Object();
-    private volatile SendState sendState = SendState.IDLE;
+    // Execution dimension only; authorization and ledger facts stay in their own fields.
+    // 这里只装执行维度；授权与账本事实各用自己的字段，不用一个 busy 兼管。
+    private volatile ExecutionState sendState = ExecutionState.IDLE;
     private volatile boolean disposed;
     private volatile JsonRpcConnection taskConnection;
     private final Map<String, DialogWrapper> interactionDialogs = new HashMap<>();
@@ -235,7 +238,18 @@ public final class ChatSessionPanel extends JPanel {
     }
 
     public boolean isBusy() {
-        return sendState != SendState.IDLE;
+        return sendState != ExecutionState.IDLE;
+    }
+
+    // Ledger actions stay disabled while a turn runs, a stop is unconfirmed or a review decision
+    // is in flight; the strip states the reason instead of leaving a dead button.
+    // 本轮执行中、停止未确认、审阅决定未返回时禁用账本动作；原因写在变更条里，而不是留一个死按钮。
+    private void syncLedgerLock() {
+        if (!SwingUtilities.isEventDispatchThread()) {
+            SwingUtilities.invokeLater(this::syncLedgerLock);
+            return;
+        }
+        changesPanel.setLock(LedgerGuard.lockReason(sendState, reviewActionPending, !toolTraces.isEmpty()));
     }
 
     public String taskId() {
@@ -566,7 +580,8 @@ public final class ChatSessionPanel extends JPanel {
         if (text.isEmpty() && attachments.isEmpty()) {
             return;
         }
-        synchronized (taskLock) { sendState = SendState.STARTING; }
+        synchronized (taskLock) { sendState = ExecutionState.STARTING; }
+        syncLedgerLock();
         String projectRoot = project.getBasePath();
         List<String> names = new ArrayList<>();
         for (Path path : attachments) {
@@ -605,7 +620,7 @@ public final class ChatSessionPanel extends JPanel {
                 var summary = coreService.syncReview(conn, sessionId).get(120, TimeUnit.SECONDS);
                 params.put("reviewRevision", summary.revision());
                 synchronized (taskLock) {
-                    if (disposed || sendState == SendState.STOPPING) {
+                    if (disposed || sendState == ExecutionState.STOPPING) {
                         finishTask();
                         return;
                     }
@@ -618,13 +633,14 @@ public final class ChatSessionPanel extends JPanel {
                         boolean cancel;
                         synchronized (taskLock) {
                             currentTaskId = taskId;
-                            cancel = disposed || sendState == SendState.STOPPING || !conn.isAlive();
-                            if (!cancel) { sendState = SendState.RUNNING; }
+                            cancel = disposed || sendState == ExecutionState.STOPPING || !conn.isAlive();
+                            if (!cancel) { sendState = ExecutionState.RUNNING; }
                             // Index the task before any token can arrive so the container can route it.
                             // 先登记 taskId，容器后续才能把属于本会话的事件路由过来。
                             if (!disposed) { owner.onTaskBound(this, taskId); }
                         }
                         if (cancel) { cancelTask(conn, taskId, "start-completed-after-stop"); }
+                        syncLedgerLock();
                     } else {
                         onChatErrorJson(response);
                     }
@@ -659,11 +675,12 @@ public final class ChatSessionPanel extends JPanel {
         String taskId;
         JsonRpcConnection conn;
         synchronized (taskLock) {
-            if (sendState == SendState.IDLE) { return; }
-            sendState = SendState.STOPPING;
+            if (sendState == ExecutionState.IDLE) { return; }
+            sendState = ExecutionState.STOPPING;
             taskId = currentTaskId;
             conn = taskConnection;
         }
+        syncLedgerLock();
         withdrawInteractions();
         if (conn != null && taskId != null) { cancelTask(conn, taskId, source); }
     }
@@ -819,7 +836,7 @@ public final class ChatSessionPanel extends JPanel {
                 todoStrip.setItems(parseTodos(params));
                 break;
             case "agent/confirm":
-                if (sendState != SendState.STOPPING) { handleConfirm(params); }
+                if (sendState != ExecutionState.STOPPING) { handleConfirm(params); }
                 break;
             case "agent/confirmWithdraw": {
                 String id = textOf(params, "confirmId");
@@ -829,7 +846,7 @@ public final class ChatSessionPanel extends JPanel {
                 break;
             }
             case "ask/user":
-                if (sendState != SendState.STOPPING) { handleAsk(params); }
+                if (sendState != ExecutionState.STOPPING) { handleAsk(params); }
                 break;
             case "ask/withdraw": {
                 String askId = params.has("askId") ? params.get("askId").getAsString() : "";
@@ -958,7 +975,7 @@ public final class ChatSessionPanel extends JPanel {
     // Fallback path: a dialog is the only option when no transcript is on screen.
     // 保底路径：对话区不在屏幕上时只能用弹框。
     private void presentConfirm(String id, ToolCallCard card, String title) {
-        if (disposed || sendState == SendState.STOPPING || pendingConfirms.containsKey(id)) { return; }
+        if (disposed || sendState == ExecutionState.STOPPING || pendingConfirms.containsKey(id)) { return; }
         pendingConfirms.put(id, card);
         card.setDecisionHandler(approved -> {
             if (pendingConfirms.remove(id) != card) { return; }
@@ -1269,7 +1286,7 @@ public final class ChatSessionPanel extends JPanel {
         synchronized (taskLock) {
             currentTaskId = null;
             taskConnection = null;
-            sendState = SendState.IDLE;
+            sendState = ExecutionState.IDLE;
         }
         withdrawInteractions();
         // Nothing is running any more: a cancelled or failed call would otherwise leave the step
@@ -1286,6 +1303,7 @@ public final class ChatSessionPanel extends JPanel {
             turnStartMs = 0;
         }
         setBusy(false);
+        syncLedgerLock();
         refreshMeta();
         owner.onTaskCleared(this);
         // The ledger may have changed without a write sync (cancel, undo from another tab).
@@ -1309,6 +1327,9 @@ public final class ChatSessionPanel extends JPanel {
             }
             review = summary;
             changesPanel.setSummary(summary);
+            // Re-rows reset every button, so the lock has to be restated after each refresh.
+            // 重建行会把按钮全部重置，每次刷新后都要把锁定原因重新写回去。
+            syncLedgerLock();
             revalidate();
         });
     }
@@ -1342,7 +1363,15 @@ public final class ChatSessionPanel extends JPanel {
     // 账本动作一次一个：ChangeReview 按集合版本校验，重叠提交只会换来过期版本错误。
     // 行级动作始终点名自己的文件；只有「全部保留/全部撤销」不传文件，作用到整个集合。
     private void submitReview(ChangeSummary.FileRow file, String action) {
-        if (disposed || reviewActionPending) {
+        // Same gate the strip renders: running, stopping or a decision already on its way would
+        // only come back as SESSION_BUSY / STALE_REVISION, so refuse here and say why.
+        // 与变更条上显示的门限一致：执行中、停止未确认、上一个决定未返回时提交只会换回
+        // SESSION_BUSY / STALE_REVISION，这里直接挡住并说明原因。
+        String lock = LedgerGuard.lockReason(sendState, reviewActionPending, !toolTraces.isEmpty());
+        if (disposed || lock != null) {
+            if (!disposed && lock != null) {
+                setStatus(AgentBundle.message(lock));
+            }
             return;
         }
         ChangeSummary.SetRow set = file == null ? openSet() : setOf(file);
@@ -1352,7 +1381,7 @@ public final class ChatSessionPanel extends JPanel {
         }
         boolean keepCurrent = "keep_current".equals(action);
         reviewActionPending = true;
-        changesPanel.setBusy(true);
+        syncLedgerLock();
         String actionId = UUID.randomUUID().toString();
         ChangeReview.Request request = file == null
                 ? ChangeReview.setAction(actionId, sessionId, set, action)
@@ -1360,14 +1389,14 @@ public final class ChatSessionPanel extends JPanel {
         coreService.reviewChanges(request, session -> isBusy(), path -> keepCurrent && confirmRelease(path))
                 .thenAccept(result -> ApplicationManager.getApplication().invokeLater(() -> {
                     reviewActionPending = false;
-                    changesPanel.setBusy(false);
+                    syncLedgerLock();
                     reportReview(result);
                     refreshChanges();
                 }))
                 .exceptionally(error -> {
                     ApplicationManager.getApplication().invokeLater(() -> {
                         reviewActionPending = false;
-                        changesPanel.setBusy(false);
+                        syncLedgerLock();
                         transcript.addNotice(AgentBundle.message("changes.failed", messageOf(error)));
                         refreshChanges();
                     });

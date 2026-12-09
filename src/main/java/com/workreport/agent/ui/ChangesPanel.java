@@ -49,6 +49,10 @@ public final class ChangesPanel extends JPanel {
     private static final Set<String> OPEN = Set.of("pending", "conflict", "prepared", "recovery_conflict");
 
     private final JLabel title = new JLabel();
+    // Why the ledger buttons are dead right now; visible text instead of a tooltip on a
+    // disabled button.
+    // 账本按钮此刻为什么不可用：写成可见文字，而不是挂在不可聚焦按钮上的 tooltip。
+    private final JLabel lockReason = new JLabel();
     private final UiButton keepAll = new UiButton(AgentBundle.message("changes.keepAll"), UiButton.Kind.GHOST);
     private final UiButton undoAll = new UiButton(AgentBundle.message("changes.undoAll"), UiButton.Kind.GHOST);
     private final JPanel rows = new JPanel();
@@ -57,7 +61,9 @@ public final class ChangesPanel extends JPanel {
 
     private Listener listener;
     private List<ChangeSummary.FileRow> files = List.of();
-    private boolean busy;
+    // Null when the ledger actions are available; otherwise the AgentBundle key naming why not.
+    // null 表示账本动作可用；否则是说明禁用原因的 AgentBundle 键。
+    private String lockKey;
 
     public ChangesPanel() {
         super(new BorderLayout());
@@ -70,10 +76,19 @@ public final class ChangesPanel extends JPanel {
 
         keepAll.setFont(UiTheme.small());
         keepAll.setPadding(6, 1);
-        keepAll.addActionListener(event -> fire(Listener::onKeepAll));
+        keepAll.addActionListener(event -> fireLedger(Listener::onKeepAll));
         undoAll.setFont(UiTheme.small());
         undoAll.setPadding(6, 1);
-        undoAll.addActionListener(event -> fire(Listener::onUndoAll));
+        undoAll.addActionListener(event -> fireLedger(Listener::onUndoAll));
+        // Keep is a ledger record, not a Git commit and not a passing verification.
+        // 保留只是账本记录，不等于 Git 提交，也不代表验证通过。
+        keepAll.setToolTipText(AgentBundle.message("changes.keepAll.tip"));
+        undoAll.setToolTipText(AgentBundle.message("changes.undoAll.tip"));
+
+        lockReason.setFont(UiTheme.small());
+        lockReason.setForeground(UiTheme.muted());
+        lockReason.setBorder(new EmptyBorder(0, UiMetrics.l(), 0, UiMetrics.l()));
+        lockReason.setVisible(false);
 
         JPanel header = new JPanel(new BorderLayout(UiMetrics.s(), 0));
         header.setOpaque(false);
@@ -84,7 +99,11 @@ public final class ChangesPanel extends JPanel {
         headerActions.add(undoAll);
         header.add(title, BorderLayout.CENTER);
         header.add(headerActions, BorderLayout.EAST);
-        add(header, BorderLayout.NORTH);
+        JPanel top = new JPanel(new BorderLayout());
+        top.setOpaque(false);
+        top.add(header, BorderLayout.NORTH);
+        top.add(lockReason, BorderLayout.CENTER);
+        add(top, BorderLayout.NORTH);
 
         rows.setOpaque(false);
         rows.setBorder(new EmptyBorder(0, UiMetrics.l(), 0, UiMetrics.l()));
@@ -122,6 +141,10 @@ public final class ChangesPanel extends JPanel {
             return;
         }
         title.setText(AgentBundle.message("changes.title", files.size()));
+        // The count says which files "all" covers: this session's set, nothing outside it.
+        // 数量说明「全部」覆盖哪些文件：本会话这一个集合，不含其它集合。
+        keepAll.setText(AgentBundle.message("changes.keepAll.count", files.size()));
+        undoAll.setText(AgentBundle.message("changes.undoAll.count", files.size()));
         rows.removeAll();
         actionable.clear();
         int visible = Math.min(files.size(), MAX_ROWS);
@@ -130,26 +153,44 @@ public final class ChangesPanel extends JPanel {
             rows.add(Box.createVerticalStrut(JBUI.scale(1)));
         }
         setVisible(true);
-        setBusy(busy);
+        applyLock();
         revalidate();
         repaint();
     }
 
-    // Ledger actions are serialized by ChangeReview; disable them while one is in flight so a
-    // double click cannot submit two actions against the same revision.
-    // 账本动作在 ChangeReview 里串行校验；提交期间禁用，避免同一版本被点两次。
-    public void setBusy(boolean value) {
-        busy = value;
+    // Ledger actions are serialized by ChangeReview and refused while a turn runs, so the owner
+    // pushes the blocking reason here; null unlocks. Diff and Open are never part of it.
+    // 账本动作在 ChangeReview 里串行校验，运行期也会被拒；由所有者下发阻塞原因，null 表示解锁。
+    // Diff 与打开不在此列。
+    public void setLock(String reasonKey) {
+        lockKey = reasonKey;
+        applyLock();
+    }
+
+    private void applyLock() {
+        boolean locked = lockKey != null;
         for (UiButton button : actionable) {
-            button.setEnabled(!value);
+            button.setEnabled(!locked);
         }
-        keepAll.setEnabled(!value && !files.isEmpty());
-        undoAll.setEnabled(!value && !files.isEmpty());
+        keepAll.setEnabled(!locked && !files.isEmpty());
+        undoAll.setEnabled(!locked && !files.isEmpty());
+        lockReason.setText(locked ? AgentBundle.message(lockKey) : "");
+        lockReason.setVisible(locked && isVisible());
+        revalidate();
         repaint();
     }
 
     private void fire(java.util.function.Consumer<Listener> intent) {
-        if (listener != null && !busy) {
+        if (listener != null) {
+            intent.accept(listener);
+        }
+    }
+
+    // Ledger intents are refused while the gate is closed; Diff and Open only read the ledger and
+    // must keep working, which is why they never go through this method.
+    // 门关着时拒绝账本意图；Diff 与打开只读账本，必须一直可用，所以它们不走这里。
+    private void fireLedger(java.util.function.Consumer<Listener> intent) {
+        if (listener != null && lockKey == null) {
             intent.accept(listener);
         }
     }
@@ -180,11 +221,11 @@ public final class ChangesPanel extends JPanel {
             if (!"deleted".equals(file.kind())) {
                 actions.add(button("changes.open", false, () -> fire(view -> view.onOpen(file))));
             }
-            actions.add(button("changes.release", true, () -> fire(view -> view.onRelease(file))));
+            actions.add(button("changes.release", true, () -> fireLedger(view -> view.onRelease(file))));
         } else if ("pending".equals(file.status())) {
             actions.add(button("changes.diff", false, () -> fire(view -> view.onDiff(file))));
-            actions.add(button("changes.keep", true, () -> fire(view -> view.onKeep(file))));
-            actions.add(button("changes.undo", true, () -> fire(view -> view.onUndo(file))));
+            actions.add(button("changes.keep", true, () -> fireLedger(view -> view.onKeep(file))));
+            actions.add(button("changes.undo", true, () -> fireLedger(view -> view.onUndo(file))));
         } else {
             // Unsettled recovery rows have no ledger action yet: the next summary refresh either
             // settles them back to pending or turns them into a conflict.
@@ -264,8 +305,9 @@ public final class ChangesPanel extends JPanel {
         }
         int width = getWidth() > 0 ? getWidth() : JBUI.scale(360);
         int headerHeight = JBUI.scale(18);
+        int lockHeight = lockKey == null ? 0 : UiMetrics.metrics(UiTheme.small()).getHeight();
         int visible = Math.min(files.size(), MAX_ROWS);
-        int height = headerHeight + visible * rowHeight() + UiMetrics.xs();
+        int height = headerHeight + lockHeight + visible * rowHeight() + UiMetrics.xs();
         Insets insets = getInsets();
         return new Dimension(width, height + insets.top + insets.bottom);
     }

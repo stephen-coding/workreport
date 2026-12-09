@@ -175,6 +175,7 @@ export class CoreSession {
       this.sendState = "idle";
       this.earlyEvents = [];
       this.panel.setBusy(false);
+      this.pushLedgerGate();
       this.panel.setStatus(t("status.coreExited", code ?? "?"));
       this.panel.appendSystem(t("sys.notice",
         t("msg.coreExited", reason?.message ?? t("msg.coreExitedDefault"))));
@@ -213,6 +214,7 @@ export class CoreSession {
     this.sendState = "starting";
     this.earlyEvents = [];
     this.panel.setBusy(true);
+    this.pushLedgerGate();
     try {
       await this.ensureStarted();
     } catch (error) {
@@ -220,6 +222,7 @@ export class CoreSession {
       this.panel.appendSystem(t("sys.error", error instanceof Error ? error.message : String(error)));
       this.sendState = "idle";
       this.panel.setBusy(false);
+      this.pushLedgerGate();
       return;
     }
     if (epoch !== this.sendEpoch || this.disposed) { return; }
@@ -227,6 +230,7 @@ export class CoreSession {
     if (!connection || this.isStopping()) {
       this.sendState = "idle";
       this.panel.setBusy(false);
+      this.pushLedgerGate();
       return;
     }
     this.panel.appendUser(text);
@@ -235,11 +239,11 @@ export class CoreSession {
     try {
       const summary = await this.syncReview(connection, this.sessionId);
       if (epoch !== this.sendEpoch || this.disposed) { return; }
-      if (this.isStopping()) { this.sendState = "idle"; this.panel.setBusy(false); this.panel.setStatus(t("status.stopped")); return; }
+      if (this.isStopping()) { this.sendState = "idle"; this.panel.setBusy(false); this.pushLedgerGate(); this.panel.setStatus(t("status.stopped")); return; }
       // Starting a turn closes the ledger for actions until it finishes.
       // 开跑后账本动作关闭，直到本轮结束。
       this.summary = summary;
-      this.panel.setChanges(summary, false);
+      this.panel.setChanges(summary, false, this.ledgerLock());
       const response = await connection.request("chat/start", {
         sessionId: this.sessionId,
         reviewRevision: summary.revision,
@@ -257,7 +261,7 @@ export class CoreSession {
       if (typeof taskId !== "string") { throw new Error("Core 未返回 taskId"); }
       this.currentTaskId = taskId;
       if (this.isStopping()) { this.stop(); }
-      else { this.sendState = "running"; }
+      else { this.sendState = "running"; this.pushLedgerGate(); }
       const events = this.earlyEvents;
       this.earlyEvents = [];
       for (const event of events) { this.onNotification(event); }
@@ -268,6 +272,7 @@ export class CoreSession {
       this.earlyEvents = [];
       this.panel.finishMessage();
       this.panel.setBusy(false);
+      this.pushLedgerGate();
       this.panel.setStatus(t("status.error"));
     }
   }
@@ -297,7 +302,7 @@ export class CoreSession {
       // 其他会话（例如正在删除的历史）的摘要不能刷到这个会话的面板上。
       if (id === this.sessionId && this.connection === connection && connection.isAlive() && !this.disposed) {
         this.summary = summary;
-        this.panel.setChanges(summary, this.canReview());
+        this.panel.setChanges(summary, this.canReview(), this.ledgerLock());
       }
     } catch (error) {
       if (this.connection === connection && connection.isAlive() && !this.disposed) {
@@ -306,10 +311,34 @@ export class CoreSession {
     }
   }
 
-  // Ledger actions wait for the turn to finish, exactly like the IntelliJ strip.
-  // 账本动作等任务结束后才开放，与 IntelliJ 的变更条一致。
+  // One rule, three answers: actionable, or the reason the strip states.
+  // Ledger actions wait while the turn runs, while a stop is unconfirmed and while an earlier
+  // decision is still on its way; Diff and Open only read the ledger and stay available.
+  // 一条规则：可用，或给出变更条上写明的原因。
+  // 执行中、停止未确认、上一个决定未返回时账本动作关闭；Diff 与打开只读账本，始终可用。
+  private ledgerLockKey(): string {
+    if (this.reviewPending) { return "changes.locked.deciding"; }
+    if (this.sendState === "starting") { return "changes.locked.starting"; }
+    if (this.sendState === "running") { return "changes.locked.running"; }
+    if (this.sendState === "stopping") { return "changes.locked.stopping"; }
+    if (this.toolRunner.hasPending(this.sessionId)) { return "changes.locked.pending"; }
+    return "";
+  }
+
   private canReview(): boolean {
-    return this.sendState === "idle" && !this.reviewPending && !this.toolRunner.hasPending(this.sessionId);
+    return this.ledgerLockKey() === "";
+  }
+
+  private ledgerLock(): string {
+    const key = this.ledgerLockKey();
+    return key ? t(key) : "";
+  }
+
+  // Restate the gate on every state change so the strip never shows a dead button without a
+  // reason; rows come from the host cache, nothing is re-read from disk.
+  // 每次状态变化都重述门限，变更条不会出现没有原因的死按钮；行数据来自宿主缓存，不重新读盘。
+  private pushLedgerGate(): void {
+    this.panel.setChangeGate(this.canReview(), this.ledgerLock());
   }
 
   // Re-read the ledger even without a Core: the local snapshot is the source of truth.
@@ -322,7 +351,7 @@ export class CoreSession {
         : await this.toolRunner.reviewSummary(this.sessionId);
       if (this.disposed) { return; }
       this.summary = summary;
-      this.panel.setChanges(summary, this.canReview());
+      this.panel.setChanges(summary, this.canReview(), this.ledgerLock());
     } catch (error) {
       if (!this.disposed) {
         this.panel.appendSystem(t("sys.reviewFailedRetry", describe(error)));
@@ -347,7 +376,7 @@ export class CoreSession {
 
   private async reviewChange(action: "keep" | "undo" | "keep_current", changeId?: string): Promise<void> {
     if (!this.canReview()) {
-      this.panel.setStatus(t("status.busyLedger"));
+      this.panel.setStatus(this.ledgerLock() || t("status.busyLedger"));
       return;
     }
     const summary = this.summary;
@@ -376,6 +405,7 @@ export class CoreSession {
     };
     this.reviewPending = true;
     this.panel.setChangeBusy(true);
+    this.pushLedgerGate();
     try {
       const result = await this.toolRunner.reviewChanges({
         actionId: randomUUID(), sessionId: this.sessionId, changeSetId: set.id,
@@ -460,6 +490,7 @@ export class CoreSession {
   stop(): void {
     if (this.sendState === "idle") { return; }
     this.sendState = "stopping";
+    this.pushLedgerGate();
     this.withdrawConfirms();
     // A card whose turn is being stopped must not stay clickable: answer skip at once.
     // 正在停止的一轮，提问卡不能再可点：立即回一个跳过。

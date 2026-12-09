@@ -327,6 +327,7 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     // 换会话后重放不能带出上一个会话的变更行。
     this.lastSummary = null;
     this.lastCanAct = false;
+    this.lastLock = "";
     this.changeBusy = false;
     this.post({ type: "reset" });
   }
@@ -396,6 +397,9 @@ export class ChatPanel implements vscode.WebviewViewProvider {
 
   private lastSummary: ReviewSummary | null = null;
   private lastCanAct = true;
+  // Why the ledger buttons are disabled, already localized; empty means actionable.
+  // 账本按钮为什么不可用（已本地化）；空串表示可用。
+  private lastLock = "";
   private changeBusy = false;
   private editModeAfterApply = true;
   private readonly transcript: TranscriptEntry[] = [];
@@ -407,10 +411,20 @@ export class ChatPanel implements vscode.WebviewViewProvider {
 
   // Whole summary in, filtered rows out: the webview never needs the revision arithmetic.
   // 整份摘要进，筛选后的行出去：webview 不接触 revision 运算。
-  setChanges(summary: ReviewSummary | null, canAct: boolean): void {
+  setChanges(summary: ReviewSummary | null, canAct: boolean, lock = ""): void {
     this.lastSummary = summary;
+    this.setChangeGate(canAct, lock);
+  }
+
+  // Restate the gate against the cached rows: no summary re-read, no revision arithmetic.
+  // A dead button without a visible reason is the defect this method exists to avoid.
+  // 用缓存的行重述门限：不重新读摘要，也不碰 revision 运算。
+  // 「没有原因的死按钮」正是这个方法要消除的问题。
+  setChangeGate(canAct: boolean, lock: string): void {
     this.lastCanAct = canAct;
-    this.post({ type: "changes", rows: ChatPanel.rowsOf(summary), revision: summary?.revision ?? 0, canAct });
+    this.lastLock = lock;
+    this.post({ type: "changes", rows: ChatPanel.rowsOf(this.lastSummary),
+      revision: this.lastSummary?.revision ?? 0, canAct, lock });
   }
 
   private static rowsOf(summary: ReviewSummary | null): Array<Record<string, unknown>> {
@@ -457,7 +471,7 @@ export class ChatPanel implements vscode.WebviewViewProvider {
       steps: [...this.steps.values()],
     });
     this.post({ type: "changes", rows: ChatPanel.rowsOf(this.lastSummary),
-      revision: this.lastSummary?.revision ?? 0, canAct: this.lastCanAct });
+      revision: this.lastSummary?.revision ?? 0, canAct: this.lastCanAct, lock: this.lastLock });
     this.post({ type: "changesBusy", value: this.changeBusy });
     this.post({ type: "editMode", afterApply: this.editModeAfterApply });
   }
@@ -557,6 +571,7 @@ export class ChatPanel implements vscode.WebviewViewProvider {
   .ccount { color: var(--vscode-descriptionForeground); font-size: 11px; }
   .cstatus { font-size: 11px; color: var(--vscode-descriptionForeground); }
   .cstatus.conflict { color: var(--vscode-errorForeground); }
+  .clock { color: var(--vscode-descriptionForeground); font-size: 11px; padding: 1px 0 2px 0; }
   .cacts { display: flex; gap: 3px; }
   .cacts button { padding: 0 6px; font-size: 11px; }
   .cacts button.ghost { background: transparent; color: var(--vscode-textLink-foreground); }
@@ -645,6 +660,9 @@ export class ChatPanel implements vscode.WebviewViewProvider {
   let changeRows = [];
   let changeCanAct = true;
   let changeBusy = false;
+  // Visible reason for the disabled ledger buttons; empty means actionable.
+  // 账本按钮禁用时的可见原因；空串表示可用。
+  let changeLock = "";
   let editModeAfter = true;
   const stepRows = new Map();
   const askCards = new Map();
@@ -750,10 +768,26 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     acts.className = "cacts";
     const ledgerDisabled = !changeCanAct || changeBusy;
     const hasPending = changeRows.some(row => row.status === "pending");
-    acts.appendChild(actionButton(L("changes.keepAll"), { type: "review", action: "keep" }, ledgerDisabled || !hasPending));
-    acts.appendChild(actionButton(L("changes.undoAll"), { type: "review", action: "undo" }, ledgerDisabled || !hasPending));
+    // The count says which files "all" covers: this session's set, nothing outside it.
+    // 数量说明「全部」覆盖哪些文件：本会话这一个集合，不含其它集合。
+    const keepAll = actionButton(L("changes.keepAll.count", changeRows.length),
+      { type: "review", action: "keep" }, ledgerDisabled || !hasPending);
+    keepAll.title = L("changes.keepAll.tip");
+    const undoAll = actionButton(L("changes.undoAll.count", changeRows.length),
+      { type: "review", action: "undo" }, ledgerDisabled || !hasPending);
+    undoAll.title = L("changes.undoAll.tip");
+    acts.appendChild(keepAll);
+    acts.appendChild(undoAll);
     head.appendChild(acts);
     changesBox.appendChild(head);
+    // Visible text, not a tooltip on a button nobody can focus.
+    // 写成可见文字，而不是挂在不可聚焦按钮上的 tooltip。
+    if (changeLock) {
+      const lock = document.createElement("div");
+      lock.className = "clock";
+      lock.textContent = changeLock;
+      changesBox.appendChild(lock);
+    }
 
     const rows = document.createElement("div");
     rows.className = "crows";
@@ -1309,6 +1343,7 @@ export class ChatPanel implements vscode.WebviewViewProvider {
       case "changes":
         changeRows = Array.isArray(message.rows) ? message.rows : [];
         changeCanAct = message.canAct !== false;
+        changeLock = String(message.lock || "");
         renderChanges();
         break;
       case "changesBusy":
