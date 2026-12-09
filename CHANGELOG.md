@@ -3,6 +3,24 @@
 Mirror of `plugin.xml` `<change-notes>`: every released version gets one section here, and the
 Marketplace entry is copied from it. Core, Shell and VS Code Shell share the numbered release.
 
+## 3.7.3
+
+紧急修复 IntelliJ 2026.1 下的工具窗口启动失败（动效开关读取异常），并为面板初始化失败增加兜底提示。
+
+- **根因**：IntelliJ 2026.1 移除了 `ide.animation.disable` 这个 registry key，`Registry.is(...)` 不再返回默认值，而是抛 `MissingResourceException`；标签条构造时的选中动效正好读它，工具窗口创建在 ChatView 之外再次被中断。
+- **修复**：`UiAnim` 对读取做容错并缓存结果（缺失 key 视为「开启动画」），装饰性开关不再能让面板构造失败。
+- **兜底**：`AgentToolWindowFactory` 捕获构造异常，就地显示错误面板（异常摘要 + `idea.log` 指引 + 重试按钮），不再留一块空白。
+- **验证**：IntelliJ `mvn test` 196 例全部通过；Core 与 VS Code 无改动。
+
+## 3.7.2
+
+3.7.1 的紧急修复：Agent 面板冷启动构造异常导致对话区整块空白（P0）。修正 ChatView 字段初始化顺序，并新增构造回归测试防止复发。
+
+- **根因**：`ChatView` 的 `ScrollFollow` 字段声明在 `BackToBottom` 之后，而该按钮构造期就要读角标文案；字段按声明顺序初始化，读到 `null` 抛 `NullPointerException`，工具窗口初始化失败，对话区整块不渲染。
+- **修复**：`ScrollFollow` 声明前移到 `BackToBottom` 之前并加防回归注释；`surefire` 增加 `--add-opens java.desktop/javax.swing`（`JBViewport` 静态初始化需要）。
+- **回归测试**：新增 `ChatViewConstructionTest`，在 EDT 上构造 `ChatView` 并断言角标可访问名；已实证旧顺序下该用例失败。
+- **验证**：IntelliJ `mvn test` 196 例全部通过（新增 1 例）；Core 与 VS Code 无改动。
+
 ## 3.7.1
 
 3.7.1 复审整改与交互整改：R01–R07 缺陷修复、UI-S01 行级 Keep/Undo、账本能力门、未收尾调用保留 unknown，以及输入区、滚动跟随、三维交付卡与确认卡授权范围。

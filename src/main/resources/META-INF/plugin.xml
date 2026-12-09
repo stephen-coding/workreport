@@ -2,7 +2,7 @@
 <idea-plugin>
     <id>com.workreport.ai-assistant</id>
     <name>Agent Coding Assistant</name>
-    <version>3.7.1</version>
+    <version>3.7.3</version>
     <vendor url="https://github.com/stephen-coding/workreport">WeeklyReport</vendor>
     <description><![CDATA[
         AI coding agent for IntelliJ-based IDEs. Chat with a language-agnostic agent core
@@ -37,6 +37,21 @@
     <resource-bundle>messages.AgentBundle</resource-bundle>
 
     <change-notes><![CDATA[
+<h3>3.7.3</h3>
+<ul>
+  <li>Critical fix for IntelliJ 2026.1: the Agent tool window failed to start because the motion switch
+      read a registry key the platform removed. Reads are now fault tolerant, and a startup failure shows
+      an error panel with a retry button instead of a blank window.</li>
+</ul>
+<p>紧急修复 IntelliJ 2026.1 下的工具窗口启动失败（动效开关读取异常），并为面板初始化失败增加兜底提示。</p>
+
+<h3>3.7.2</h3>
+<ul>
+  <li>Critical fix for 3.7.1: the Agent panel came up blank because ChatView read a field before its
+      initializer ran; field order is fixed and a construction test now guards it.</li>
+</ul>
+<p>3.7.1 的紧急修复：Agent 面板冷启动构造异常导致对话区整块空白（P0）。修正 ChatView 字段初始化顺序，并新增构造回归测试防止复发。</p>
+
 <h3>3.7.1</h3>
 <ul>
   <li>Review fixes R01-R07 and UI-S01, ledger capability gate, unknown unresolved calls, and

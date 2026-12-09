@@ -4,7 +4,7 @@
 
 **IntelliJ IDEA 插件 + VS Code 扩展 · 由语言无关的 Python Agent Core 驱动**
 
-[![Version](https://img.shields.io/badge/version-3.7.1-blue.svg)](https://github.com/stephen-coding/workreport)
+[![Version](https://img.shields.io/badge/version-3.7.3-blue.svg)](https://github.com/stephen-coding/workreport)
 [![IntelliJ](https://img.shields.io/badge/IntelliJ-2025.2--2026.3-green.svg)](https://www.jetbrains.com/idea/)
 ![Build](https://img.shields.io/badge/since--build-252%20%7C%20until--build-263.*-lightgrey.svg)
 [![JDK](https://img.shields.io/badge/JDK-25%20build%20%2F%2021%20bytecode-orange.svg)](https://adoptium.net/)
@@ -361,8 +361,8 @@ powershell -File scripts/build_native.ps1
 
 | 产物 | 路径 | 说明 |
 |---|---|---|
-| 可安装 zip | `target/workreport-ai-assistant-3.7.1.zip` | 内置 `agent-core/agent-core.exe`，用户机器**不需要 Python** |
-| 插件 jar | `target/workreport-intellij-plugin-3.7.1.jar` | 插件本体，不含 Core 可执行文件 |
+| 可安装 zip | `target/workreport-ai-assistant-3.7.3.zip` | 内置 `agent-core/agent-core.exe`，用户机器**不需要 Python** |
+| 插件 jar | `target/workreport-intellij-plugin-3.7.3.jar` | 插件本体，不含 Core 可执行文件 |
 | Core 可执行文件 | `core/dist/agent-core.exe` | 也可单独被 `AGENT_CORE_EXE` 指定 |
 
 只跑 `mvn package` 而不先构建 Core 时，zip 不含可执行文件，插件会回退到开发模式（需要 Python + `AGENT_CORE_HOME`）。
@@ -384,7 +384,7 @@ powershell -File scripts/build_native.ps1
 
 | 项 | 当前值 |
 |---|---|
-| 插件版本 | 3.7.1 |
+| 插件版本 | 3.7.3 |
 | 目标平台（编译用） | `intellij.version = 263.7307.259`（2026.3） |
 | 安装区间 | `since-build=252` / `until-build=263.*`（2025.2 ~ 2026.3） |
 | Kotlin | `2.4.21-RC`（平台内置 `kotlin-stdlib` 版本），必须与目标平台一致 |
@@ -395,7 +395,7 @@ powershell -File scripts/build_native.ps1
 升级平台时 `pom.xml` 的 `intellij.version`、`kotlin.version` 与 `plugin.xml` 的 `since-build` /
 `until-build` 必须一起改；版本号规则与多版本测试方法见 [COMPATIBILITY.md](COMPATIBILITY.md)。
 
-### 版本演进（v2.0 → v3.7.1）
+### 版本演进（v2.0 → v3.7.3）
 
 | 版本 | 提交 | 主要变更 |
 |---|---|---|
@@ -431,6 +431,8 @@ powershell -File scripts/build_native.ps1
 | v3.4.0 | 3.3.3 之后 | 变更审阅（after_apply + 变更账本 + Keep/Undo）、工具执行重构、回答语言 auto/zh-CN/en |
 | v3.7.0 | 3.4.0 之后 | 可靠性优先：工作区信任 + 结构化命令授权 + 执行日志与 `runtime/reconcile`、显式终态、验证证据与根级 token 预算、`code_navigation`、双端设置对齐 21 字段 |
 | v3.7.1 | 3.7.0 之后 | 复审整改 R01–R07 与 UI-S01、账本能力门、未收尾调用保留 unknown、输入区/滚动/交付卡/确认卡交互整改 |
+| v3.7.2 | 3.7.1 之后 | 紧急修复：Agent 面板冷启动空白（ChatView 字段初始化顺序 NPE），并新增构造回归测试 |
+| v3.7.3 | 3.7.2 之后 | 紧急修复：IntelliJ 2026.1 下工具窗口启动失败（动效开关读取已移除的 registry key），并新增初始化失败兜底面板 |
 
 M1–M8 的从零落地集中在 `a49411f` ~ `47eafe6`；更早的 `bf89f58` 是重构前最后一次 CDN 下载修复。
 
