@@ -3,6 +3,13 @@
 Mirror of `plugin.xml` `<change-notes>`: every released version gets one section here, and the
 Marketplace entry is copied from it. Core, Shell and VS Code Shell share the numbered release.
 
+## 3.7.1
+
+3.7.1 复审整改与交互整改：R01–R07 缺陷修复、UI-S01 行级 Keep/Undo、账本能力门、未收尾调用保留 unknown，以及输入区、滚动跟随、三维交付卡与确认卡授权范围。
+
+- **验证**：Core `unittest` 570 例（跳过 2）、IntelliJ `mvn test` 195 例、VS Code `npm test` 170 例全部通过；
+  `protocolVersion` 与已声明能力名不变，两端可各自升级。
+
 ## 3.7.0
 
 可靠性优先：先确认信任再执行、命令授权结构化、执行记录可核对、验证结论有证据、成本有硬上限。三阶段（3.5 执行安全与恢复 / 3.6 可靠代码理解 / 3.7 验证交付与成本）合成一个构建，Core 与 IntelliJ、VS Code 两个 Shell 同步落地。
@@ -18,6 +25,17 @@ Marketplace entry is copied from it. Core, Shell and VS Code Shell share the num
 - **设置项双端对齐**：新增 `verification_mode` / `verification_profiles` / `root_token_budget` / `index_max_files` 四个字段，`check-settings` 断言两端一致（现为 21 字段），IntelliJ 设置页新增「可靠性」卡片（验证模式、验证档案、根预算、索引上限与一键授予信任）。
 - **协议**：`protocolVersion` 保持 1.0，新增可选能力 `workspace-trust-v1` / `execution-recovery-v1` / `command-policy-v1` / `verification-evidence-v1` / `root-budget-v1` / `code-navigation-v1` / `index-policy-v1` / `task-outcomes-v1`；双方声明才启用，旧 Core 忽略多余字段，旧 Shell 不下发时 Core 用默认值（`suggest` / 100000 / 50000），两端可各自升级。
 - **验证**：Core `unittest` **542 例**（跳过 2）、9 个协议冒烟全过；`tests/java-core` **117 例**；插件 `mvn test` **144 例**（含 `AgentBundleParityTest` / `ResponseLanguageTest` / `EditReviewModeTest` 及变更账本、执行队列、命令进程用例）与 `mvn -DskipTests package` 通过；VS Code `npm test` **147 例**、`check:settings` 21 字段一致、`smoke` 与 `smoke:lifecycle` 通过。
+- **3.7.0 已知问题与整改（开发分支完成，随 3.7.1 发布）**：[复审报告](docs/RELIABILITY_IMPLEMENTATION_REVIEW_3.7.0.md)对 `cd73e4c..c6690e1` 确认了 7 项缺陷与 1 项 UI 缺陷。3.7.0 发布构建按既定判定照常提供，下列修复不改变 `protocolVersion` 与能力名：
+  - `R01` `_git_inspect` 的位置参数没有约束，`git config core.sshCommand …` 这类写操作能借只读分类被自动执行；改为子命令级只读 profile，flags 与位置参数双白名单。
+  - `R02` 未声明 `workspace-trust-v1` 的 Shell 原先免于受限模式（fail-open），索引、内联补全、MCP 与项目文件读取全部放行；现一律 fail-closed，`_trust_managed()` 只决定是否额外记录证据。
+  - `R03` 两端 `ExecutionJournal` 把意图写盘当作事后证据（写不进只静默），现意图是前置条件：写不进就拒绝启动命令并回 `RUNTIME_STORE_FAILED` / `not_executed`，终态仍只做证据。
+  - `R04` 工具调用只写意图不结算，`session/delete` 会被永久拦在 `TOOL_RESULT_UNKNOWN`；现在正常的 `tool/result` 会结算 durable invocation，`unknown` 仍然不结算。
+  - `R05` `code_files` 的主键无法用 `ALTER TABLE ADD COLUMN` 迁移，旧库与三列 `ON CONFLICT` 不匹配；改为主键事务化重建，行数据保留。
+  - `R06` 验证聚合遇到 `PASSED` 就提前返回通过，失败会被遮蔽；现在按 `profileId` 取当前 attempt，必需检查全部通过才算通过。
+  - `R07` 预算预留只在 `run_with_retries` 外层做一次，内部重试不逐次预留；现在下沉到每次 transport attempt，并修正 provider usage 键名未归一化（`prompt_tokens` 与 `in`）导致真实端点预留永不结算的问题。
+  - `UI-S01` IntelliJ 行级 Keep/Undo 不带 `changeId`，会被放大成整个变更集的批量动作；现在行级动作始终点名目标文件，集合范围只留给「全部保留 / 全部撤销」按钮。
+  - 复审整改后的验证：Core `unittest` **570 例**（跳过 2）、插件 `mvn test` **152 例**、VS Code `npm test` **150 例**。
+  - `UI-U0`（[UI 与交互整改方案](docs/UI_INTERACTION_REMEDIATION_DESIGN.md) 的安全语义阶段）：账本动作改为双端同一条能力门——本轮「准备中 / 运行中 / 取消中」、审阅决定已在提交、以及仍有未回报调用时，Keep / Undo / 结束跟踪一律禁用，并在变更条上写出具体原因（IntelliJ `ChangesPanel` 新增一行可见原因，VS Code 变更区新增 `.clock` 行），不再只靠一次性的状态行或静默吞点；Diff 与「打开」只读账本，任何状态下仍可用。规则抽到与平台无关的 `ui/state/LedgerGuard`（配套 `ExecutionState` 取代 `ChatSessionPanel` 私有的 `SendState`），两端共用同一套词汇并可单测；「全部保留 / 全部撤销」改为带目标数量（`全部保留（3）`），并用可见文案与提示说明属于本会话当前变更集、不提交 Git、不替代验证。
 - **版本号收口**：`pom.xml`、`plugin.xml` 与内置 Core 可执行文件同步 3.7.0（`agent-core --version` 与 `core/hello.coreVersion` 都应是 3.7.0）。
 
 ## 3.4.0

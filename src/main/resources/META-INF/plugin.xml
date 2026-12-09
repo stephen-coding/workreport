@@ -2,7 +2,7 @@
 <idea-plugin>
     <id>com.workreport.ai-assistant</id>
     <name>Agent Coding Assistant</name>
-    <version>3.7.0</version>
+    <version>3.7.1</version>
     <vendor url="https://github.com/stephen-coding/workreport">WeeklyReport</vendor>
     <description><![CDATA[
         AI coding agent for IntelliJ-based IDEs. Chat with a language-agnostic agent core
@@ -37,6 +37,13 @@
     <resource-bundle>messages.AgentBundle</resource-bundle>
 
     <change-notes><![CDATA[
+<h3>3.7.1</h3>
+<ul>
+  <li>Review fixes R01-R07 and UI-S01, ledger capability gate, unknown unresolved calls, and
+      composer/scroll/delivery/confirm interaction remediation; see CHANGELOG.md.</li>
+</ul>
+<p>3.7.1 复审整改与交互整改：R01–R07 缺陷修复、UI-S01 行级 Keep/Undo、账本能力门、未收尾调用保留 unknown，以及输入区、滚动跟随、三维交付卡与确认卡授权范围。</p>
+
 <h3>3.7.0</h3>
 <ul>
   <li>Workspace trust comes first: a restricted workspace launches no process, reads no project

@@ -187,6 +187,11 @@ async function main() {
 
     legacy = true;
     connection.notify("ide/hello", { protocolVersion: "1.0", ide: "legacy-smoke", capabilities: [] });
+    // R02: an unmanaged Shell counts as restricted, so the legacy wire-format
+    // scenario still needs trust before reading project files.
+    // R02 之后未声明信任的 Shell 按受限处理，旧格式场景也要先交信任才能读文件。
+    const trusted = await connection.request("workspace/trust", { state: "trusted", epoch: 1, source: "smoke" });
+    assert.equal(trusted.result.accepted, true);
     const old = await start("legacy");
     assert.equal((await finish(old)).method, "chat/finish");
     const oldInvoke = received.find(m => m.method === "tool/invoke" && m.params.taskId === old).params;

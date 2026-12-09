@@ -1,6 +1,6 @@
 # Plugin Evolution and Detailed Design: 3.5–3.7
 
-> Status: Proposed design, pending review. Implementation has not started.
+> Status: 3.5–3.7 shipped as 3.7.0. The third-party review of that build and the fixes it triggered are recorded in [RELIABILITY_IMPLEMENTATION_REVIEW_3.7.0.md](RELIABILITY_IMPLEMENTATION_REVIEW_3.7.0.md). Sections 2 and 10 keep the pre-implementation baseline and the acceptance targets; they are not a claim that every target has been certified.
 
 ## 1. Executive conclusion
 
@@ -18,7 +18,7 @@ The next three proposed releases are:
 | 3.6 | Fresh and explainable code context | Find relevant current code, understand references, and avoid context overflow or silent retrieval degradation |
 | 3.7 | Verified delivery and bounded cost | Separate implemented, checked, and accepted work; account for the entire agent team’s usage |
 
-This is a design-only deliverable. No application code, configuration, or release artifacts were modified. Version numbers and effort estimates below are proposals, not release commitments.
+This document was originally a design-only deliverable; the implementation it describes now ships as 3.7.0. Version numbers and effort estimates below are proposals, not release commitments.
 
 ### 1.1 Evolution to date
 

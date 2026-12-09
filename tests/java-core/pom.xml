@@ -50,6 +50,10 @@
                         <testInclude>com/workreport/agent/rpc/RpcPendingTest.java</testInclude>
                         <testInclude>com/workreport/agent/tools/*Test.java</testInclude>
                     </testIncludes>
+                    <testExcludes>
+                        <!-- ExecutionJournal logs through the IDE platform, so this layer skips it. -->
+                        <testExclude>com/workreport/agent/tools/ExecutionJournalTest.java</testExclude>
+                    </testExcludes>
                 </configuration>
             </plugin>
             <plugin>

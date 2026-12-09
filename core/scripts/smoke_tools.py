@@ -114,6 +114,20 @@ def main() -> int:
             return 2
         print("OK core/hello")
 
+        # R02: a Shell that never sent workspace/trust stays restricted, so
+        # read-only project tools are gated until trust lands.
+        # R02 之后未授信的 Shell 一律受限：先交信任，读文件才会放行。
+        send({"method": "ide/hello", "params": {
+            "protocolVersion": "1.0",
+            "capabilities": ["workspace-trust-v1"],
+        }})
+        send({"id": "trust-1", "method": "workspace/trust", "params": {
+            "state": "trusted", "epoch": 1, "source": "smoke",
+        }})
+        granted = wait_for(lambda m: m.get("id") == "trust-1", timeout=10)
+        if not granted or (granted.get("result") or {}).get("accepted") is not True:
+            failures.append("trust: workspace/trust not accepted (%r)" % (granted,))
+
         send({"method": "settings/update", "params": {
             "provider": "openai_compat",
             "base_url": "http://127.0.0.1:%d" % port,

@@ -201,7 +201,7 @@ label.setFont(JBFont.h1());
 |---|---|---|
 | `tool-lifecycle-v2` | `tool/invoke` 带 `invocationId` 与分阶段预算；新增 `tool/progress`、`tool/cancel` 与 `chat/toolStart` / `chat/toolEnd` 的 `invocationId` | 退回旧的单次 `tool/invoke` 请求/响应，Shell 串行执行写操作，不显示单独进度 |
 | `change-review-v1` | `after_apply` 写入、`changes/update` / `changes/snapshot` 账本与恢复核对 | 自动降为逐次 `before_apply` 预览，不提供 Keep / Undo；输入区模式 chip 如实显示当前行为 |
-| `workspace-trust-v1` | 握手后下发 `workspace/trust`（`state` / 单调 `epoch` / `root`）；受限工作区禁执行、禁项目资产读取、禁索引、禁 MCP | Core 不做信任门控，保持旧行为；Shell 仍按自己的能力与提示运行 |
+| `workspace-trust-v1` | 握手后下发 `workspace/trust`（`state` / 单调 `epoch` / `root`）；受限工作区禁执行、禁项目资产读取、禁索引、禁 MCP | 未声明该能力的 Shell 一律按受限工作区处理（fail-closed）：不建索引、不给内联补全、不起 MCP、拒绝读取项目文件，只保留历史与变更核对；Shell 补发 `workspace/trust` 后恢复 |
 | `execution-recovery-v1` | Shell 上报 `runtime/reconcile` 分页快照（每页 100 条），Core 导入终态、只有意图保持 `unknown` | 旧 Core 以 `unknown method` 拒绝该请求，Shell 保留本地日志、不做核对 |
 | `command-policy-v1` | `tool/invoke` 带 `execution`（`mode` / `executable` / `args` / `cwd` / `requestHash` / `category`） | Shell 回退到模型自己给的 `argv` / `command`，由 Shell 自行确认 |
 | `verification-evidence-v1` | `tool/result` 可带 `verification` 事实（仅已批准档案）；Core 据此写验证记录并可失效 | Core 忽略 `verification` 字段，不产生证据 |
