@@ -41,6 +41,20 @@ function Replace-All([string]$text, [string]$find, [string]$with, [string]$desc)
     return $text.Replace($find, $with)
 }
 
+# Replace only the project's own <version>: the first one that follows the project artifactId.
+# A blind Replace-All over "<version>$prev</version>" also rewrote the maven-assembly-plugin
+# version (3.7.1 -> 3.7.2), which then failed to resolve.
+function Replace-ProjectVersion([string]$text, [string]$prev, [string]$next, [string]$desc) {
+    $anchor = '<artifactId>workreport-intellij-plugin</artifactId>'
+    $i = $text.IndexOf($anchor)
+    if ($i -lt 0) { Warn "anchor not found: $desc"; return $text }
+    $find = "<version>$prev</version>"
+    $j = $text.IndexOf($find, $i)
+    if ($j -lt 0) { Warn "anchor not found: $desc"; return $text }
+    Note $desc
+    return $text.Substring(0, $j) + "<version>$next</version>" + $text.Substring($j + $find.Length)
+}
+
 # Insert a block right before the first occurrence of an anchor.
 function Insert-Before([string]$text, [string]$anchor, [string]$block, [string]$desc) {
     $i = $text.IndexOf($anchor)
@@ -132,8 +146,8 @@ $summaryEn = "Maintenance build of $prev - same feature set, republished under a
 $nl = "`n"
 if ($pluginXmlBefore.Contains("`r`n")) { $nl = "`r`n" }
 
-# pom.xml version
-$newPom = Replace-All $pomText ("<version>$prev</version>") ("<version>$Version</version>") "pom.xml version"
+# pom.xml version (project coordinates only, never plugin versions)
+$newPom = Replace-ProjectVersion $pomText $prev $Version "pom.xml version"
 
 # plugin.xml version
 $newPluginXml = Replace-All $pluginXmlBefore ("<version>$prev</version>") ("<version>$Version</version>") "plugin.xml version"
