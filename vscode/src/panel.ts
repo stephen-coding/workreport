@@ -310,6 +310,13 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     this.post({ type: "status", text });
   }
 
+  // A send that never started hands the draft back; the webview refuses when the user has typed
+  // something new in the meantime, so fresh work is never overwritten.
+  // 没真正开跑的发送把草稿交回输入框；用户已重新输入时页面会拒收，不会覆盖新内容。
+  restoreDraft(text: string): void {
+    this.post({ type: "draft", text });
+  }
+
   // Replace the whole checklist; an empty list hides the area.
   // 整表覆盖任务清单；为空时隐藏该区域。
   setTodos(todos: TodoItem[]): void {
@@ -1370,6 +1377,15 @@ export class ChatPanel implements vscode.WebviewViewProvider {
         break;
       case "status":
         status.textContent = message.text;
+        break;
+      case "draft":
+        // Only an empty box takes the draft back: text typed during the failed request wins.
+        // 只把草稿放回空输入框：失败期间用户重新输入的内容优先。
+        if (!input.value.trim() && message.text) {
+          input.value = message.text;
+          autoGrow();
+          input.focus();
+        }
         break;
       case "todos": {
         todoItems = Array.isArray(message.todos) ? message.todos : [];

@@ -125,6 +125,12 @@ public final class ChatSessionPanel extends JPanel {
     private boolean reviewActionPending;
     private boolean composerSized;
     private String autoTitle;
+    // The draft handed to ``chat/start``; it is put back into the composer only if that request
+    // never got going, so a failed send does not eat what the user wrote.
+    // 交给 ``chat/start`` 的草稿；只有这次请求根本没跑起来时才放回输入框，
+    // 发送失败不能吞掉用户写的内容。
+    private String pendingDraftText;
+    private List<Path> pendingDraftAttachments = List.of();
     private String modelLabel = "";
     private long turnStartMs;
     // Wall-clock of the last finished turn, frozen for the chip once the ticker stops.
@@ -592,6 +598,10 @@ public final class ChatSessionPanel extends JPanel {
             names.add(ChatAttachment.displayName(path, projectRoot));
         }
         transcript.addUserMessage(text.isEmpty() ? AgentBundle.message("ui.attachmentOnly") : text, names);
+        // Keep the draft until the Core confirms the task started; the error paths restore it.
+        // 在 Core 确认任务开始前保留草稿，失败分支才能把它放回去。
+        pendingDraftText = text;
+        pendingDraftAttachments = List.copyOf(attachments);
         composer.reset();
         updateTitleFrom(text);
         // Start the clock and reset the counters for the meta chip of this turn.
@@ -635,6 +645,10 @@ public final class ChatSessionPanel extends JPanel {
                     boolean ok = response.has("ok") && response.get("ok").getAsBoolean();
                     if (ok) {
                         String taskId = response.getAsJsonObject("result").get("taskId").getAsString();
+                        // The task exists, so the draft is no longer owed back to the user.
+                        // 任务已经开起来了，草稿不再需要还原。
+                        pendingDraftText = null;
+                        pendingDraftAttachments = List.of();
                         boolean cancel;
                         synchronized (taskLock) {
                             currentTaskId = taskId;
@@ -652,12 +666,16 @@ public final class ChatSessionPanel extends JPanel {
                 }).exceptionally(ex -> {
                     transcript.addErrorMessage(AgentBundle.message("ui.error.prefix") + " " + ex.getMessage());
                     finishTask();
+                    restoreDraft();
+                    applyTurnEnd(true);
                     return null;
                 });
             } catch (Exception e) {
                 LOG.warn("send failed", e);
                 transcript.addErrorMessage(AgentBundle.message("ui.error.prefix") + " " + e.getMessage());
                 finishTask();
+                restoreDraft();
+                applyTurnEnd(true);
             }
         });
     }
@@ -1269,7 +1287,22 @@ public final class ChatSessionPanel extends JPanel {
         transcript.addErrorMessage(AgentBundle.message("ui.error.prefix") + " " + text);
         offerTrust(error.has("code") ? error.get("code").getAsString() : "");
         finishTask();
+        restoreDraft();
         applyTurnEnd(true);
+    }
+
+    // Hand the saved draft back to the composer. The composer refuses when the user has typed
+    // something in the meantime, so this never overwrites fresh work.
+    // 把保存的草稿交回输入框；若用户在这期间已重新输入，输入框会拒收，不会覆盖新内容。
+    private void restoreDraft() {
+        if (pendingDraftText == null && pendingDraftAttachments.isEmpty()) {
+            return;
+        }
+        String text = pendingDraftText;
+        List<Path> files = pendingDraftAttachments;
+        pendingDraftText = null;
+        pendingDraftAttachments = List.of();
+        composer.restoreDraft(text == null ? "" : text, files);
     }
 
     // The workspace is restricted, so nothing that runs code or reads project assets is allowed.

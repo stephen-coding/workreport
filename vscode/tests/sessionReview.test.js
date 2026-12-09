@@ -19,7 +19,7 @@ Module._load = load;
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 function harness(options = {}) {
-  const frames = [], notices = [], states = [], gates = [], statuses = [];
+  const frames = [], notices = [], states = [], gates = [], statuses = [], drafts = [];
   const session = Object.create(CoreSession.prototype);
   let alive = true;
   const connection = { isAlive: () => alive, coreHello: async () => ({ capabilities: options.legacy ? [] : ["change-review-v1"] }),
@@ -38,12 +38,15 @@ function harness(options = {}) {
       setEditReview: () => {}, changeDiff: async () => ({}), reviewChanges: async () => ({ succeeded: 0, conflicts: 0, failed: 0, items: [] }) },
     panel: { appendSystem: text => notices.push(text), setBusy: busy => states.push(busy), appendUser: () => {}, setStatus: text => statuses.push(text),
       finishMessage: () => {}, withdrawConfirm: () => {}, showHistory: () => {},
+      // A failed start must hand the message back instead of dropping it.
+      // 启动失败要把消息交回输入框，而不是丢掉。
+      restoreDraft: text => drafts.push(text),
       setChanges: (summary, canAct, lock) => gates.push({ canAct, lock }),
       setChangeGate: (canAct, lock) => gates.push({ canAct, lock }),
       setChangeBusy: () => {}, setEditMode: () => {}, setStep: () => {},
       showAsk: () => {}, withdrawAsk: () => {}, appendReasoning: () => {} },
   });
-  return { session, connection, frames, notices, states, gates, statuses, value,
+  return { session, connection, frames, notices, states, gates, statuses, drafts, value,
     disconnect: () => { alive = false; } };
 }
 
@@ -57,6 +60,23 @@ test("摘要失败阻止聊天启动并恢复发送按钮", async () => {
   const h = harness({ source: async () => { throw new Error("损坏账本"); } }); await h.session.send("继续");
   assert.equal(h.frames.length, 0); assert.equal(h.session.sendState, "idle"); assert.equal(h.states.at(-1), false);
   assert.ok(h.notices.some(text => text.includes("损坏账本")));
+  // Nothing was sent, so the draft goes back to the input box.
+  // 什么都没发出去，草稿要交回输入框。
+  assert.equal(h.drafts.at(-1), "继续");
+});
+
+test("chat/start 失败时草稿交回输入框，成功后不再交回", async () => {
+  const failed = harness({ request: (method, params) => method === "chat/start"
+    ? { ok: false, error: { message: "Core 忙" } }
+    : { ok: true, result: { received: true, complete: params.last, revision: params.revision } } });
+  await failed.session.send("继续");
+  assert.equal(failed.session.sendState, "idle");
+  assert.equal(failed.drafts.at(-1), "继续");
+
+  const ok = harness();
+  await ok.session.send("继续");
+  assert.equal(ok.session.sendState, "running");
+  assert.equal(ok.drafts.length, 0);
 });
 
 test("摘要核对期间停止或断连后不发送迟到 chat/start", async () => {

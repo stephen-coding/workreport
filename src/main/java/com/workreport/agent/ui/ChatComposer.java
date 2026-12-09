@@ -16,6 +16,7 @@ import com.workreport.agent.ui.design.UiButton;
 import com.workreport.agent.ui.design.UiIcons;
 import com.workreport.agent.ui.design.UiMetrics;
 import com.workreport.agent.ui.design.UiTheme;
+import com.workreport.agent.ui.state.ComposerRules;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
@@ -29,12 +30,15 @@ import java.awt.event.ComponentAdapter;
 import java.awt.event.ComponentEvent;
 import java.awt.event.FocusAdapter;
 import java.awt.event.FocusEvent;
+import java.awt.event.InputMethodEvent;
+import java.awt.event.InputMethodListener;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.geom.RoundRectangle2D;
 import java.io.File;
 import java.nio.file.Path;
+import java.text.AttributedCharacterIterator;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -109,6 +113,7 @@ public final class ChatComposer extends JPanel {
     private final UiButton attachButton;
     private final UiButton settingsButton;
     private final UiButton sendButton;
+    private final UiButton stopButton;
     private final UiButton modelButton;
     private final UiButton editButton;
     private final UiButton teamButton;
@@ -116,21 +121,19 @@ public final class ChatComposer extends JPanel {
     private final ComposerBox box;
     private final JPanel toolbar;
 
-    // One round button does both jobs: arrow sends, square stops the running task.
-    // 一个圆形按钮兼任两职：箭头发送，方块停止当前任务。
+    // Send and stop are two separate round buttons: an arrow sends, a square stops the running
+    // task. Sharing one button made the first click of a double-click kill a long task, so the
+    // stop used to need a one-second guard window; separate controls make that rule unnecessary.
+    // 发送与停止是两个独立的圆形按钮：箭头发送，方块停止当前任务。
+    // 共用一个按钮时，连点的第一下会杀掉长任务，只能靠一秒保护窗口兜底；拆开后这条隐式规则不再需要。
     private final Icon sendIcon = new ArrowIcon(JBUI.scale(14));
-    private final Icon stopIcon = new StopIcon(JBUI.scale(12));
+    private final Icon stopIcon = new StopIcon(JBUI.scale(9), UiTheme.ERROR);
 
     private List<String> models = List.of();
     private String activeModel = "";
     private List<TeamOption> teams = List.of();
     private String activeTeam = "";
     private boolean busy;
-    // The round button both sends and stops, so the tap that lands right after sending is
-    // a double-click, not a decision: a long task died that way, hence the guard window.
-    // 同一个按钮兼任发送与停止：发送后紧接着的第二下是连点，不是真想停，需要保护窗口。
-    private static final long STOP_GUARD_MS = 1000;
-    private long busySinceMs;
     private boolean collapseAfterSend;
     private int lastNotifiedHeight;
     // Typing coalescing: a full re-measure runs once the user pauses briefly.
@@ -170,19 +173,14 @@ public final class ChatComposer extends JPanel {
         sendButton.setCircular(true);
         sendButton.setPadding(7, 7);
         sendButton.setToolTipText(AgentBundle.message("ui.composer.send.tip"));
-        sendButton.addActionListener(e -> {
-            if (busy) {
-                // Ignore the fast re-click: stop is deliberate only once the task has been
-                // running for the guard window.
-                // 连点的第二下忽略：任务跑过保护窗口之后，点停止才算真的要停。
-                if (System.currentTimeMillis() - busySinceMs < STOP_GUARD_MS) {
-                    return;
-                }
-                listener.onStop();
-                return;
-            }
-            triggerSend();
-        });
+        sendButton.addActionListener(e -> triggerSend());
+
+        stopButton = new UiButton(null, stopIcon, UiButton.Kind.OUTLINE);
+        stopButton.setCircular(true);
+        stopButton.setPadding(9, 9);
+        stopButton.setToolTipText(AgentBundle.message("ui.composer.stop.tip"));
+        stopButton.setVisible(false);
+        stopButton.addActionListener(e -> listener.onStop());
 
         modelButton = new UiButton("", new ChevronIcon(JBUI.scale(9)), UiButton.Kind.GHOST);
         modelButton.setPadding(5, 3);
@@ -361,13 +359,15 @@ public final class ChatComposer extends JPanel {
     }
 
     public void setBusy(boolean busy) {
-        if (busy && !this.busy) {
-            busySinceMs = System.currentTimeMillis();
-        }
         this.busy = busy;
-        sendButton.setIcon(busy ? stopIcon : sendIcon);
-        sendButton.setToolTipText(AgentBundle.message(busy ? "ui.composer.stop.tip" : "ui.composer.send.tip"));
-        sendButton.setEnabled(true);
+        // The stop button only exists while a task runs; the send button greys out instead of
+        // turning into a different control under the pointer.
+        // 停止钮只在任务运行时出现；发送钮置灰，而不是在指针下变成另一个控件。
+        stopButton.setVisible(ComposerRules.stopVisible(busy));
+        if (toolbar != null) {
+            toolbar.revalidate();
+            toolbar.repaint();
+        }
         // Switching teams mid-run would only confuse the next dispatch.
         // 运行中切团队只会让下一次派发混乱，因此直接置灰。
         // The roster being unknown is not a reason to grey it out: the click loads it.
@@ -378,11 +378,12 @@ public final class ChatComposer extends JPanel {
         box.repaint();
     }
 
-    // Idle with an empty box and no attachment means nothing to send; while a task runs the same
-    // button stops it.
-    // 空闲、无输入也没有附件时无可发送内容；任务运行时同一个按钮用来停止。
+    // Idle with an empty box and no attachment means nothing to send; a running task has nothing
+    // to send either, so the stop button is the only exit.
+    // 空闲、无输入也没有附件时无可发送内容；任务运行时同样发不出去，只有停止钮可用。
     private void updateSendState() {
-        sendButton.setEnabled(busy || !input.getText().trim().isEmpty() || !attachments.isEmpty());
+        sendButton.setEnabled(ComposerRules.canSend(busy, !input.getText().trim().isEmpty(),
+                !attachments.isEmpty()));
     }
 
     private void onInputChanged() {
@@ -417,10 +418,34 @@ public final class ChatComposer extends JPanel {
     public void reset() {
         collapseAfterSend = true;
         input.setText("");
+        // A composition that was cut off by sending must not keep Enter muted forever.
+        // 发送打断的组字不能把回车永远吞掉。
+        input.clearComposition();
         attachments.clear();
         refreshAttachments();
         refreshHeight();
         input.requestFocusInWindow();
+    }
+
+    // Put a failed draft back where it came from. Text the user typed while the request was in
+    // flight wins: restoring over it would delete fresh work.
+    // 发送失败时把草稿放回原处；用户在这期间重新输入的内容优先，不能被还原覆盖。
+    public void restoreDraft(String text, List<Path> files) {
+        if (!ComposerRules.canRestoreDraft(input.getText().isBlank(), !attachments.isEmpty())) {
+            return;
+        }
+        if (text != null && !text.isEmpty()) {
+            input.setText(text);
+            input.setCaretPosition(input.getDocument().getLength());
+        }
+        if (files != null) {
+            for (Path path : files) {
+                if (path != null) {
+                    addAttachment(path);
+                }
+            }
+        }
+        updateSendState();
     }
 
     // ------------------------------------------------------------------ attachments
@@ -543,6 +568,7 @@ public final class ChatComposer extends JPanel {
         JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, UiMetrics.xs(), 0));
         right.setOpaque(false);
         right.add(settingsButton);
+        right.add(stopButton);
         right.add(sendButton);
 
         bar.add(left, BorderLayout.WEST);
@@ -606,14 +632,21 @@ public final class ChatComposer extends JPanel {
         input.getActionMap().put("chat-send", new AbstractAction() {
             @Override
             public void actionPerformed(ActionEvent e) {
-                if (busy) {
-                    // Nothing can go out while the agent is running, so fall back to a newline
-                    // instead of swallowing the key.
-                    // 任务在跑时发不出去，把回车让给换行，避免按键没反应。
-                    input.replaceSelection("\n");
-                    return;
+                switch (ComposerRules.enterAction(busy, input.isComposingText())) {
+                    case IGNORE:
+                        // The Enter belongs to the IME candidate window; committing the text must
+                        // not also send it.
+                        // 这个回车属于输入法候选窗；上屏文字不能被顺手当发送。
+                        return;
+                    case NEWLINE:
+                        // Nothing can go out while the agent is running, so fall back to a newline
+                        // instead of swallowing the key.
+                        // 任务在跑时发不出去，把回车让给换行，避免按键没反应。
+                        input.replaceSelection("\n");
+                        return;
+                    default:
+                        triggerSend();
                 }
-                triggerSend();
             }
         });
     }
@@ -727,15 +760,19 @@ public final class ChatComposer extends JPanel {
             super.paintComponent(g);
         }
 
-        // Bottom-right shortcut reminder, only while the box is empty.
-        // 右下角的快捷键提示，只在空输入时显示。
+        // Bottom-right shortcut reminder. While a task runs it always states the rule in force
+        // (Enter breaks the line, the stop button ends the task); when idle it only shows up in
+        // an empty box, where the tip cannot collide with what is being typed.
+        // 右下角的快捷键提示。运行中始终写明当前规则（回车换行、停止钮结束任务）；
+        // 空闲时只在空输入框里显示，免得和正在输入的文字打架。
         private void paintKeyHint(Graphics2D g2) {
-            if (busy || !input.getText().isEmpty()) {
+            String key = ComposerRules.keyHint(busy, !input.getText().isEmpty());
+            if (key == null) {
                 return;
             }
             Font font = UiTheme.small();
             FontMetrics metrics = UiMetrics.metrics(font);
-            String hint = AgentBundle.message("ui.composer.keys");
+            String hint = AgentBundle.message(key);
             int x = getWidth() - getInsets().right - metrics.stringWidth(hint);
             int y = getHeight() - getInsets().bottom + metrics.getAscent() + JBUI.scale(1);
             if (x < getInsets().left || y > getHeight()) {
@@ -898,6 +935,10 @@ public final class ChatComposer extends JPanel {
 
         private static final String HINT = AgentBundle.message("composer.hint");
 
+        // True while the IME is still composing: Enter there belongs to the candidate window.
+        // 输入法仍在组字时为真：这时的回车属于候选窗。
+        private boolean composing;
+
         InputArea() {
             setLineWrap(true);
             setWrapStyleWord(true);
@@ -906,6 +947,29 @@ public final class ChatComposer extends JPanel {
             setMargin(new Insets(0, 0, 0, 0));
             setFont(baseFont());
             setForeground(UIUtil.getLabelForeground());
+            addInputMethodListener(new InputMethodListener() {
+                @Override
+                public void inputMethodTextChanged(InputMethodEvent event) {
+                    // Committed characters are already text; anything beyond that is still being
+                    // composed and must not be delivered as an Enter.
+                    // 已上屏的字符就是正文；超出的部分仍在组字，不能被当成回车投递。
+                    AttributedCharacterIterator text = event.getText();
+                    int length = text == null ? 0 : text.getEndIndex() - text.getBeginIndex();
+                    composing = length > event.getCommittedCharacterCount();
+                }
+
+                @Override
+                public void caretPositionChanged(InputMethodEvent event) {
+                }
+            });
+        }
+
+        boolean isComposingText() {
+            return composing;
+        }
+
+        void clearComposition() {
+            composing = false;
         }
 
         @Override
@@ -965,14 +1029,17 @@ public final class ChatComposer extends JPanel {
         }
     }
 
-    // Rounded square inside the round button while a task is running.
-    // 任务运行中，圆形按钮里显示圆角方块。
+    // Rounded square of the stop button; the colour comes from the theme because the button is an
+    // outline circle rather than a filled one.
+    // 停止按钮里的圆角方块，颜色取自主题——按钮本身是描边圆，不是实心圆。
     private static final class StopIcon implements Icon {
 
         private final int size;
+        private final Color color;
 
-        StopIcon(int size) {
+        StopIcon(int size, Color color) {
             this.size = size;
+            this.color = color;
         }
 
         @Override
@@ -990,9 +1057,9 @@ public final class ChatComposer extends JPanel {
             Graphics2D g2 = (Graphics2D) g.create();
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             g2.translate(x, y);
-            g2.setColor(Color.WHITE);
+            g2.setColor(color);
             g2.fill(new RoundRectangle2D.Float(0, 0, size, size,
-                    JBUI.scale(3), JBUI.scale(3)));
+                    JBUI.scale(2), JBUI.scale(2)));
             g2.dispose();
         }
     }

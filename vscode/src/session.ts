@@ -220,6 +220,7 @@ export class CoreSession {
     } catch (error) {
       if (epoch !== this.sendEpoch || this.disposed) { return; }
       this.panel.appendSystem(t("sys.error", error instanceof Error ? error.message : String(error)));
+      this.panel.restoreDraft(text);
       this.sendState = "idle";
       this.panel.setBusy(false);
       this.pushLedgerGate();
@@ -228,6 +229,7 @@ export class CoreSession {
     if (epoch !== this.sendEpoch || this.disposed) { return; }
     const connection = this.connection;
     if (!connection || this.isStopping()) {
+      this.panel.restoreDraft(text);
       this.sendState = "idle";
       this.panel.setBusy(false);
       this.pushLedgerGate();
@@ -268,6 +270,9 @@ export class CoreSession {
     } catch (error) {
       if (epoch !== this.sendEpoch || this.disposed) { return; }
       this.panel.appendSystem(t("sys.error", error instanceof Error ? error.message : String(error)));
+      // ``chat/start`` never produced a task, so the message was never delivered: hand it back.
+      // ``chat/start`` 没开出任务，这段消息根本没送达，交回输入框。
+      this.panel.restoreDraft(text);
       this.sendState = "idle";
       this.earlyEvents = [];
       this.panel.finishMessage();
