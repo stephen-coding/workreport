@@ -506,6 +506,9 @@ export class ChatPanel implements vscode.WebviewViewProvider {
   .todo-row { padding-left: 10px; }
   .todo-row.active { font-weight: bold; }
   #log { white-space: pre-wrap; word-break: break-word; overflow-y: auto; flex: 1; min-height: 80px; }
+  #jump { height: 0; text-align: center; }
+  #jumpLatest { position: relative; top: -32px; font-size: 11px; padding: 2px 10px;
+                border: 1px solid var(--vscode-focusBorder); border-radius: 10px; }
   #bar { display: flex; gap: 6px; margin-bottom: 6px; }
   #history { max-height: 40vh; overflow-y: auto; margin-bottom: 6px;
              border: 1px solid var(--vscode-input-border, #555); }
@@ -620,6 +623,7 @@ export class ChatPanel implements vscode.WebviewViewProvider {
   <div id="memory" hidden></div>
   <div id="todos" hidden></div>
   <div id="log" role="region" aria-label="${t("a11y.transcript")}"></div>
+  <div id="jump" hidden><button id="jumpLatest">${t("jump.latest")}</button></div>
   <div id="changes" hidden></div>
   <div id="status" role="status" aria-live="polite" aria-atomic="true">${t("status.starting")}</div>
   <textarea id="input" aria-label="${t("input.placeholder")}" placeholder="${t("input.placeholder")}"></textarea>
@@ -657,6 +661,8 @@ export class ChatPanel implements vscode.WebviewViewProvider {
   const stop = document.getElementById("stop");
   const changesBox = document.getElementById("changes");
   const editModeBtn = document.getElementById("editMode");
+  const jumpBox = document.getElementById("jump");
+  const jumpLatest = document.getElementById("jumpLatest");
   let current = null;
   let todoItems = [];
   let todosCollapsed = false;
@@ -676,7 +682,14 @@ export class ChatPanel implements vscode.WebviewViewProvider {
   let reasoningBody = null;
   let pendingDelta = "";
   let deltaTimer = null;
-  let deltaStuck = true;
+  // Follow policy shared with IntelliJ: only a user gesture changes it, a programmatic scroll
+  // never does, and the badge counts messages and steps rather than tokens.
+  // 与 IntelliJ 一致的跟随策略：只有用户手势能改变它，程序滚动不算；角标只数消息与步骤，不数 token。
+  const SLACK = 24;
+  let followLatest = true;
+  let pendingNew = 0;
+  let suppressScroll = false;
+  let lastLogTop = 0;
 
   const TODO_MARKS = {
     pending: "☐",
@@ -715,14 +728,58 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     }
   }
 
-  // Only follow the tail when the reader was already there (same rule as IntelliJ).
-  // 仅当读者本来就在底部时才跟随（与 IntelliJ 一致）。
-  function atBottom() {
-    return log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+  function distanceFromBottom() {
+    return Math.max(0, log.scrollHeight - log.scrollTop - log.clientHeight);
   }
 
-  // 40 ms token batching: one DOM write per frame, scroll only when the reader is at the tail.
-  // token 按 40 ms 合批：每帧一次 DOM 写入，仅读者在底部时才跟随。
+  function scrollToTail() {
+    suppressScroll = true;
+    log.scrollTop = log.scrollHeight;
+    // The scroll event lands after this task; the flag must survive until then.
+    // scroll 事件在本任务之后到达，标记要撑到那时。
+    requestAnimationFrame(() => { suppressScroll = false; });
+    renderJump();
+  }
+
+  function followTail() {
+    if (followLatest) scrollToTail();
+    else { pendingNew += 1; renderJump(); }
+  }
+
+  function renderJump() {
+    const show = !followLatest || distanceFromBottom() > SLACK;
+    jumpBox.hidden = !show;
+    if (show) {
+      jumpLatest.textContent = pendingNew > 0 ? L("jump.new", pendingNew) : L("jump.latest");
+    }
+  }
+
+  // Only a moved scrollTop proves a gesture: content growth and layout leave it alone.
+  // 只有 scrollTop 真的变了才能证明是滚动手势：内容变长与布局都不会动它。
+  log.addEventListener("scroll", () => {
+    const top = log.scrollTop;
+    const moved = Math.abs(top - lastLogTop) > 1;
+    lastLogTop = top;
+    if (!moved || suppressScroll) return;
+    if (distanceFromBottom() <= SLACK) {
+      followLatest = true;
+      pendingNew = 0;
+    } else {
+      followLatest = false;
+    }
+    renderJump();
+  });
+
+  jumpLatest.addEventListener("click", () => {
+    // The one explicit resume: the user asked for the tail.
+    // 唯一的显式恢复：用户自己要求回到最新。
+    followLatest = true;
+    pendingNew = 0;
+    scrollToTail();
+  });
+
+  // 40 ms token batching: one DOM write per frame, scroll only while following.
+  // token 按 40 ms 合批：每帧一次 DOM 写入，只在跟随状态下贴底。
   function flushDelta() {
     if (deltaTimer) {
       clearTimeout(deltaTimer);
@@ -732,7 +789,9 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     if (!current) current = block("assistant", "助手：");
     current.textContent += pendingDelta;
     pendingDelta = "";
-    if (deltaStuck) log.scrollTop = log.scrollHeight;
+    // Streamed text never counts as news: one answer stays one item in the badge.
+    // 流式正文从不计入新内容：一段回答在角标里始终只算一条。
+    if (followLatest) scrollToTail();
   }
 
   function block(role, text) {
@@ -740,7 +799,6 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     div.className = role;
     div.textContent = text;
     log.appendChild(div);
-    log.scrollTop = log.scrollHeight;
     return div;
   }
 
@@ -863,8 +921,8 @@ export class ChatPanel implements vscode.WebviewViewProvider {
   // 同一 key 更新同一行：一次工具调用一行。
   function upsertStep(key, text, state) {
     let row = stepRows.get(key);
-    const stuck = atBottom();
-    if (!row) {
+    const fresh = !row;
+    if (fresh) {
       row = document.createElement("div");
       row.className = "step";
       log.appendChild(row);
@@ -873,7 +931,10 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     row.textContent = text;
     row.className = "step " + (state === "failed" || state === "unknown" ? "failed"
       : state === "running" || state === "awaiting_approval" || state === "queued" ? "running" : "done");
-    if (stuck) log.scrollTop = log.scrollHeight;
+    // One badge per call, not one per progress event.
+    // 每次调用只记一条角标，不按进度事件重复计数。
+    if (fresh) followTail();
+    else if (followLatest) scrollToTail();
   }
 
   function timeText(ms) {
@@ -901,7 +962,7 @@ export class ChatPanel implements vscode.WebviewViewProvider {
   function appendReasoning(text, fresh) {
     if (fresh || !reasoningBody) reasoningStart();
     reasoningBody.textContent += text;
-    if (atBottom()) log.scrollTop = log.scrollHeight;
+    if (followLatest) scrollToTail();
   }
 
   function dropAsk(askId) {
@@ -990,7 +1051,7 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     card.appendChild(acts);
     askCards.set(askId, card);
     log.appendChild(card);
-    log.scrollTop = log.scrollHeight;
+    followTail();
   }
 
   // session/search wraps hits in <mark>; build real nodes instead of innerHTML.
@@ -1279,6 +1340,9 @@ export class ChatPanel implements vscode.WebviewViewProvider {
         } else {
           block("system", message.text);
         }
+        // Every append goes through the same follow decision; none may bypass it.
+        // 所有追加入口走同一条跟随判断，不允许绕过。
+        followTail();
         break;
       case "replay": {
         // The host owns the transcript; rebuilding the DOM must not lose it.
@@ -1298,7 +1362,11 @@ export class ChatPanel implements vscode.WebviewViewProvider {
         for (const step of (message.steps || [])) {
           upsertStep(String(step.key || ""), String(step.text || ""), String(step.state || ""));
         }
-        log.scrollTop = log.scrollHeight;
+        // A rebuilt view keeps the follow decision the user made before it was rebuilt.
+        // 重建的视图沿用用户在重建前做出的跟随决定。
+        lastLogTop = log.scrollTop;
+        if (followLatest) scrollToTail();
+        else renderJump();
         break;
       }
       case "reset":
@@ -1318,6 +1386,12 @@ export class ChatPanel implements vscode.WebviewViewProvider {
         historyBox.hidden = true;
         memoryBox.hidden = true;
         artifactsBox.hidden = true;
+        // A different conversation starts at its tail with no badge from the previous one.
+        // 换到另一个会话：从尾部开始，不带着上一个会话的角标。
+        followLatest = true;
+        pendingNew = 0;
+        lastLogTop = 0;
+        renderJump();
         break;
       case "history":
         renderHistory(message.entries);
@@ -1338,7 +1412,6 @@ export class ChatPanel implements vscode.WebviewViewProvider {
         // Coalesce streaming tokens into one 40 ms frame, like the IntelliJ transcript.
         // 流式 token 按 40 ms 合批，与 IntelliJ 侧一致。
         if (!deltaTimer) {
-          deltaStuck = atBottom();
           deltaTimer = setTimeout(flushDelta, 40);
         }
         pendingDelta += message.text;
@@ -1450,7 +1523,7 @@ export class ChatPanel implements vscode.WebviewViewProvider {
         card.appendChild(no);
         confirmCards.set(message.id, card);
         log.appendChild(card);
-        log.scrollTop = log.scrollHeight;
+        followTail();
         break;
       }
       default:

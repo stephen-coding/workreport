@@ -7,6 +7,7 @@ import com.workreport.agent.ui.design.UiAnim;
 import com.workreport.agent.ui.design.UiIcons;
 import com.workreport.agent.ui.design.UiMetrics;
 import com.workreport.agent.ui.design.UiTheme;
+import com.workreport.agent.ui.state.ScrollFollow;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
@@ -41,7 +42,6 @@ public final class ChatView extends JPanel implements TranscriptView {
     // 常驻行数：只保留最近的部分，更早的收进一行“查看更早”。
     private static final int KEEP_ROWS = 120;
     private static final int REVEAL_BATCH = 40;
-    private static final int PIN_SLACK = 48;
     private static final int SMOOTH_SCROLL_MS = 160;
 
     private static final Logger LOG = Logger.getInstance(ChatView.class);
@@ -51,6 +51,19 @@ public final class ChatView extends JPanel implements TranscriptView {
     private final Overlay overlay;
     private final BackToBottom backToBottom = new BackToBottom();
     private final Timer flushTimer;
+    // One follow policy for every append path: stream text, steps, notices, errors, cards and
+    // replays all go through it, so none of them can yank the view while the user reads history.
+    // 所有追加入口共用一条跟随策略：流式正文、步骤、提示、错误、卡片、回放都走它，
+    // 任何一条都不能在用户读历史时强拉视图。
+    private final ScrollFollow scrollFollow = new ScrollFollow();
+    // Our own scrolls must not be mistaken for a user gesture.
+    // 程序自己发起的滚动不能被当成用户手势。
+    private boolean programmaticScroll;
+    private int lastBarValue;
+    // Row kept in place while content above it changes (batch trim, history reveal).
+    // 上方内容变化（批量卸载、展开更早）时需要保持位置的锚点行。
+    private ChatRowView anchorRow;
+    private int anchorOffset;
 
     private final List<ChatRowView> rows = new ArrayList<>();
     private final StringBuilder buffer = new StringBuilder();
@@ -96,7 +109,7 @@ public final class ChatView extends JPanel implements TranscriptView {
         scrollPane.setOpaque(false);
         scrollPane.getViewport().setOpaque(false);
         scrollPane.getVerticalScrollBar().setUnitIncrement(UiMetrics.scale(40));
-        scrollPane.getVerticalScrollBar().addAdjustmentListener(event -> updatePill());
+        scrollPane.getVerticalScrollBar().addAdjustmentListener(event -> onBarAdjusted());
         // The transcript is one named scroll region; every row inside exposes its own text.
         // 对话区是一个带名称的滚动区域；内部每一行各自暴露可读文本。
         scrollPane.getAccessibleContext().setAccessibleName(AgentBundle.message("ui.chat.transcript"));
@@ -399,6 +412,8 @@ public final class ChatView extends JPanel implements TranscriptView {
             mountEmptyState();
             content.revalidate();
             content.repaint();
+            scrollFollow.reset();
+            lastBarValue = 0;
             updatePill();
         });
     }
@@ -433,7 +448,6 @@ public final class ChatView extends JPanel implements TranscriptView {
     }
 
     private void flushNow() {
-        boolean pinned = isPinnedToBottom();
         boolean changed = false;
         if (reasoningDirty && reasoning != null) {
             reasoningDirty = false;
@@ -450,7 +464,9 @@ public final class ChatView extends JPanel implements TranscriptView {
         }
         content.revalidate();
         content.repaint();
-        if (pinned) {
+        // Streamed text never counts as "new content": one answer stays one item in the badge.
+        // 流式正文从不计入「新内容」：一段回答在角标里始终只算一条。
+        if (scrollFollow.following()) {
             scrollToBottom(false);
         }
         updatePill();
@@ -486,6 +502,12 @@ public final class ChatView extends JPanel implements TranscriptView {
     // ---------------------------------------------------------------- rows
 
     private void appendRow(ChatRowView row) {
+        // While the user reads history, new rows and the batch trim must not move their view.
+        // 用户在看历史时，新增行与批量卸载都不能挪动他们的视图。
+        boolean keepPlace = !scrollFollow.following();
+        if (keepPlace) {
+            captureAnchor();
+        }
         rows.add(row);
         if (emptyState != null) {
             content.remove(emptyState);
@@ -495,6 +517,9 @@ public final class ChatView extends JPanel implements TranscriptView {
         content.add(row);
         content.revalidate();
         content.repaint();
+        if (keepPlace) {
+            restoreAnchor();
+        }
     }
 
     private void removeRow(ChatRowView row) {
@@ -533,6 +558,9 @@ public final class ChatView extends JPanel implements TranscriptView {
     }
 
     private void revealOlder() {
+        // Revealing rows above the viewport changes their y; the row being read must stay put.
+        // 展开视口上方的行会改变它们的 y；正在阅读的那一行必须留在原地。
+        captureAnchor();
         hiddenFrom = Math.max(0, hiddenFrom - REVEAL_BATCH);
         content.removeAll();
         if (hiddenFrom > 0) {
@@ -547,6 +575,7 @@ public final class ChatView extends JPanel implements TranscriptView {
         }
         content.revalidate();
         content.repaint();
+        restoreAnchor();
     }
 
     private void mountEmptyState() {
@@ -564,19 +593,42 @@ public final class ChatView extends JPanel implements TranscriptView {
 
     // ---------------------------------------------------------------- scrolling
 
+    // Every content append ends here. Following scrolls to the tail; reading history only counts
+    // the arrival, so the badge says how much is waiting instead of silently moving the view.
+    // 所有追加内容最终都走这里：跟随则贴底；读历史则只记一笔，角标说明还有多少新内容，
+    // 而不是默默把视图拉走。
     private void followTail() {
-        if (isPinnedToBottom()) {
+        if (scrollFollow.following()) {
             scrollToBottom(false);
+        } else {
+            scrollFollow.newContent(1);
         }
         updatePill();
     }
 
-    private boolean isPinnedToBottom() {
+    private int distanceFromBottom() {
         JScrollBar bar = scrollPane.getVerticalScrollBar();
-        return bar.getValue() + bar.getVisibleAmount() >= bar.getMaximum() - PIN_SLACK;
+        return Math.max(0, bottomOf(bar) - bar.getValue());
+    }
+
+    // A value change is the only proof of a scroll gesture: layout passes change the extent but
+    // leave the value alone, and our own scrolls are flagged.
+    // 只有 value 变化才能证明是滚动手势：布局只改可视范围不改 value，程序自己的滚动带有标记。
+    private void onBarAdjusted() {
+        int value = scrollPane.getVerticalScrollBar().getValue();
+        boolean moved = value != lastBarValue;
+        lastBarValue = value;
+        if (moved && !programmaticScroll) {
+            scrollFollow.userScroll(distanceFromBottom());
+        }
+        updatePill();
     }
 
     private void scrollToBottom(boolean smooth) {
+        if (smooth) {
+            scrollFollow.resume();
+        }
+        int mark = scrollFollow.mark();
         // Several flushes can land in one frame; one scroll request is enough.
         // 一帧内可能来了多次刷新，一次滚动请求就够了。
         if (!smooth) {
@@ -589,25 +641,31 @@ public final class ChatView extends JPanel implements TranscriptView {
             if (!smooth) {
                 scrollScheduled = false;
             }
+            // The mark was taken when the batch was scheduled. If the user scrolled since, this
+            // batch must not move their view.
+            // 标记是在调度这批内容时记下的；用户之后滚动过，这批就不许再动视图。
+            if (!scrollFollow.settle(mark, distanceFromBottom())) {
+                updatePill();
+                return;
+            }
             JScrollBar bar = scrollPane.getVerticalScrollBar();
             int end = bottomOf(bar);
             if (end <= bar.getValue()) {
-                LOG.debug("scrollToBottom skipped: already at " + end);
+                updatePill();
                 return;
             }
             LOG.debug("scrollToBottom " + bar.getValue() + " -> " + end
                     + (smooth ? " (smooth)" : ""));
             if (!smooth) {
-                bar.setValue(end);
+                setBarValue(bar, end);
                 return;
             }
             int from = bar.getValue();
             // The list can keep growing while the tween runs, so the end is re-read on every
             // frame and the last frame always lands on the newest bottom.
             // 动画期间内容可能还在增长：每帧重新读取终点，最后一帧一定落在最新的底部。
-            UiAnim.animate(SMOOTH_SCROLL_MS, progress -> {
-                bar.setValue(Math.round(from + (bottomOf(bar) - from) * progress));
-            });
+            UiAnim.animate(SMOOTH_SCROLL_MS, progress ->
+                    setBarValue(bar, Math.round(from + (bottomOf(bar) - from) * progress)));
         });
     }
 
@@ -618,13 +676,63 @@ public final class ChatView extends JPanel implements TranscriptView {
         return Math.max(bar.getMinimum(), bar.getMaximum() - bar.getVisibleAmount());
     }
 
+    private void setBarValue(JScrollBar bar, int value) {
+        programmaticScroll = true;
+        try {
+            bar.setValue(value);
+        } finally {
+            programmaticScroll = false;
+        }
+    }
+
     private void updatePill() {
-        boolean show = !isPinnedToBottom();
+        boolean show = !scrollFollow.following() || distanceFromBottom() > ScrollFollow.SLACK;
         if (backToBottom.isVisible() != show) {
             backToBottom.setVisible(show);
             backToBottom.revalidate();
             backToBottom.repaint();
         }
+        if (show) {
+            backToBottom.refreshLabel();
+        }
+    }
+
+    // Remember the row currently at the top of the viewport and how far into it the user is.
+    // 记住视口顶部那一行，以及用户已经读到它内部的多少偏移。
+    private void captureAnchor() {
+        anchorRow = null;
+        anchorOffset = 0;
+        Point top = SwingUtilities.convertPoint(scrollPane.getViewport(), 0, 0, content);
+        for (ChatRowView row : rows) {
+            if (row.getParent() != content) {
+                continue;
+            }
+            int y = row.getY();
+            if (y <= top.y && y + row.getHeight() > top.y) {
+                anchorRow = row;
+                anchorOffset = top.y - y;
+                return;
+            }
+        }
+    }
+
+    // Put the anchor back where it was. When the row itself was unmounted there is nothing stable
+    // to return to, so the view is left alone instead of guessing a neighbour.
+    // 把锚点放回原处；锚点行已卸载时没有稳定参照，宁可不纠也不猜一个邻居。
+    private void restoreAnchor() {
+        ChatRowView row = anchorRow;
+        int offset = anchorOffset;
+        anchorRow = null;
+        if (row == null || row.getParent() != content) {
+            return;
+        }
+        SwingUtilities.invokeLater(() -> {
+            if (row.getParent() != content) {
+                return;
+            }
+            JScrollBar bar = scrollPane.getVerticalScrollBar();
+            setBarValue(bar, Math.max(bar.getMinimum(), Math.min(bottomOf(bar), row.getY() - offset)));
+        });
     }
 
     private static void runOnEdt(Runnable action) {
@@ -734,16 +842,36 @@ public final class ChatView extends JPanel implements TranscriptView {
             });
             addActionListener(event -> {
                 LOG.debug("back-to-bottom clicked");
-                // Lay out whatever changed since the last pass before measuring: reading the
-                // bottom of a stale layout is how a click ends up scrolling nowhere.
-                // 先强制布局再量底部：用过期布局量出的底部就是“滚到原地”。
+                // The only explicit resume: the user asked for the tail, so this batch may follow
+                // even though following was off a moment ago.
+                // 唯一的显式恢复：用户明确要求回到最新，因此即使刚才不在跟随，这一批也可以贴底。
                 scrollPane.validate();
                 scrollToBottom(true);
             });
         }
 
+        private String currentLabel;
+
+        // The badge counts messages and steps, never tokens.
+        // 角标只数消息与步骤，不数 token。
         private String label() {
-            return AgentBundle.message("ui.chat.backToBottom");
+            int pending = scrollFollow.pending();
+            return pending > 0
+                    ? AgentBundle.message("ui.chat.newContent", pending)
+                    : AgentBundle.message("ui.chat.backToBottom");
+        }
+
+        void refreshLabel() {
+            String next = label();
+            if (!next.equals(currentLabel)) {
+                currentLabel = next;
+                getAccessibleContext().setAccessibleName(next);
+                revalidate();
+                repaint();
+                if (getParent() != null) {
+                    getParent().revalidate();
+                }
+            }
         }
 
         @Override
