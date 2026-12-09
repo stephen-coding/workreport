@@ -6,7 +6,7 @@
 
     <groupId>com.workreport</groupId>
     <artifactId>workreport-intellij-plugin</artifactId>
-    <version>3.7.1</version>
+    <version>3.7.3</version>
     <packaging>jar</packaging>
 
     <name>Work Report AI Assistant</name>
@@ -271,6 +271,11 @@
                 <version>3.2.5</version>
                 <configuration>
                     <useModulePath>false</useModulePath>
+                    <!-- ChatView builds a JBScrollPane, whose JBViewport static initializer reflects
+                         into javax.swing; a plain JUnit fork needs that package opened. -->
+                    <!-- ChatView 会构造 JBScrollPane，其 JBViewport 静态初始化反射访问 javax.swing；
+                         纯 JUnit fork 需要开放这个包。 -->
+                    <argLine>--add-opens java.desktop/javax.swing=ALL-UNNAMED</argLine>
                 </configuration>
             </plugin>
 

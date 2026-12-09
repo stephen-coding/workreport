@@ -50,13 +50,16 @@ public final class ChatView extends JPanel implements TranscriptView {
     private final JPanel content = new JPanel();
     private final JBScrollPane scrollPane;
     private final Overlay overlay;
-    private final BackToBottom backToBottom = new BackToBottom();
-    private final Timer flushTimer;
     // One follow policy for every append path: stream text, steps, notices, errors, cards and
     // replays all go through it, so none of them can yank the view while the user reads history.
     // 所有追加入口共用一条跟随策略：流式正文、步骤、提示、错误、卡片、回放都走它，
     // 任何一条都不能在用户读历史时强拉视图。
+    // Declared before BackToBottom on purpose: that button reads its badge label from this field
+    // inside its constructor, and field initializers run in declaration order.
+    // 故意声明在 BackToBottom 之前：该按钮构造期就要读角标文案，而字段按声明顺序初始化。
     private final ScrollFollow scrollFollow = new ScrollFollow();
+    private final BackToBottom backToBottom = new BackToBottom();
+    private final Timer flushTimer;
     // Our own scrolls must not be mistaken for a user gesture.
     // 程序自己发起的滚动不能被当成用户手势。
     private boolean programmaticScroll;

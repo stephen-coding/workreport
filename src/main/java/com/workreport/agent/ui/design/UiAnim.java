@@ -62,10 +62,34 @@ public final class UiAnim {
         }
     }
 
+    // Cached because a missing key throws on every read: without the cache each animate() call
+    // would build a MissingResourceException stack. Only written from the EDT.
+    // 缓存结果：key 缺失时每次读取都会抛异常，不缓存的话每次动效都要构造一遍堆栈。只在 EDT 写。
+    private static Boolean motionReduced;
+
     // Application is null in unit tests and in tooling without a platform: animate normally there.
     // 单元测试或无平台环境里 application 为空：按正常动画处理。
     private static boolean reduceMotion() {
-        return ApplicationManager.getApplication() != null && Registry.is("ide.animation.disable");
+        if (ApplicationManager.getApplication() == null) {
+            return false;
+        }
+        if (motionReduced == null) {
+            motionReduced = readMotionReduced();
+        }
+        return motionReduced;
+    }
+
+    private static boolean readMotionReduced() {
+        try {
+            return Registry.is("ide.animation.disable");
+        } catch (RuntimeException e) {
+            // IntelliJ 2026.1 dropped this key and Registry.is now throws MissingResourceException
+            // instead of returning a default. A decorative motion switch must never fail the
+            // tool window construction, so treat an unknown key as "animations on".
+            // 2026.1 移除了这个 key，Registry.is 不再返回默认值而是抛异常。动效开关只是装饰，
+            // 不能因此让工具窗口构造失败：读不到就按「开启动画」处理。
+            return false;
+        }
     }
 
     // Convenience for hover fades: `target` 0 or 1, and the setter receives the blended value.
