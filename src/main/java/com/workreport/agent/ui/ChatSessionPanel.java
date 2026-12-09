@@ -1337,8 +1337,10 @@ public final class ChatSessionPanel extends JPanel {
     }
 
     // One ledger action at a time: ChangeReview validates the set revision, so two overlapping
-    // clicks would only produce STALE_REVISION errors.
+    // clicks would only produce STALE_REVISION errors. A row action always names its own file;
+    // only the "keep all / undo all" buttons pass no row and act on the whole set.
     // 账本动作一次一个：ChangeReview 按集合版本校验，重叠提交只会换来过期版本错误。
+    // 行级动作始终点名自己的文件；只有「全部保留/全部撤销」不传文件，作用到整个集合。
     private void submitReview(ChangeSummary.FileRow file, String action) {
         if (disposed || reviewActionPending) {
             return;
@@ -1351,8 +1353,10 @@ public final class ChatSessionPanel extends JPanel {
         boolean keepCurrent = "keep_current".equals(action);
         reviewActionPending = true;
         changesPanel.setBusy(true);
-        ChangeReview.Request request = new ChangeReview.Request(UUID.randomUUID().toString(), sessionId,
-                set.id(), set.revision(), action, keepCurrent && file != null ? file.id() : null);
+        String actionId = UUID.randomUUID().toString();
+        ChangeReview.Request request = file == null
+                ? ChangeReview.setAction(actionId, sessionId, set, action)
+                : ChangeReview.rowAction(actionId, sessionId, set, action, file);
         coreService.reviewChanges(request, session -> isBusy(), path -> keepCurrent && confirmRelease(path))
                 .thenAccept(result -> ApplicationManager.getApplication().invokeLater(() -> {
                     reviewActionPending = false;

@@ -28,6 +28,22 @@ public final class ChangeReview<T> {
     public ChangeReview(ChangeExecutor<T> executor, Queue queue, Predicate<String> busy, Confirmation confirmCurrent) {
         this.executor = executor; this.queue = queue; this.busy = busy; this.confirmCurrent = confirmCurrent;
     }
+    // A row action must name its target: a null changeId widens the action to every unresolved
+    // file in the set, so only the explicit "keep all / undo all" buttons may omit it.
+    // 行级动作必须点名目标：changeId 为 null 会放大成集合内全部未决文件，
+    // 只有明确的「全部保留/全部撤销」按钮才可以省略。
+    public static Request rowAction(String actionId, String sessionId, ChangeSummary.SetRow set,
+                                    String action, ChangeSummary.FileRow file) {
+        if (file == null || file.id() == null || file.id().isEmpty()) {
+            throw new IllegalArgumentException("行级变更动作缺少目标文件。");
+        }
+        return new Request(actionId, sessionId, set.id(), set.revision(), action, file.id());
+    }
+
+    public static Request setAction(String actionId, String sessionId, ChangeSummary.SetRow set, String action) {
+        return new Request(actionId, sessionId, set.id(), set.revision(), action, null);
+    }
+
     public CompletableFuture<Result> apply(Request request) { return queue.enqueue(() -> run(request)); }
     /** 在项目队列内核对中断的审阅动作；结果持久化后才能进入过期清理。 */
     public CompletableFuture<List<Result>> recover() { return queue.enqueue(() -> reconcileInterrupted(executor)); }
