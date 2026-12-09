@@ -161,6 +161,35 @@ class TestStatusFor(unittest.TestCase):
         # turn the task into a passing one.
         self.assertEqual(self.service.status_for("t1"), FAILED)
 
+    def test_a_passing_profile_cannot_hide_a_failing_one(self):
+        # ``unit`` green + ``integration`` red is a failed verification, not a
+        # passed one: the two checks answer different questions.
+        integration = VerificationProfile.parse(
+            dict(PROFILE, profileId="integration", args=["verify"], label="集成测试"))
+        self.service.record("t1", self.profile, 0)
+        self.service.record("t1", integration, 1)
+        self.assertEqual(self.service.status_for("t1"), FAILED)
+
+    def test_a_rerun_replaces_the_profile_attempt_in_both_directions(self):
+        integration = VerificationProfile.parse(
+            dict(PROFILE, profileId="integration", args=["verify"], label="集成测试"))
+        self.service.record("t1", self.profile, 0)
+        self.service.record("t1", integration, 1)
+        self.service.record("t1", integration, 0)
+        # Only the current attempt per profile counts, so the rerun turns the
+        # integration check green while ``unit`` stays green.
+        self.assertEqual(self.service.status_for("t1"), PASSED)
+        self.service.record("t1", self.profile, 2)
+        self.assertEqual(self.service.status_for("t1"), FAILED)
+
+    def test_a_stale_check_blocks_the_whole_task(self):
+        integration = VerificationProfile.parse(
+            dict(PROFILE, profileId="integration", args=["verify"], label="集成测试"))
+        self.service.record("t1", self.profile, 0)
+        self.service.record("t1", integration, 0)
+        self.service.invalidate("source-changed", "t1")
+        self.assertEqual(self.service.status_for("t1"), STALE)
+
 
 class TestSuggest(unittest.TestCase):
 

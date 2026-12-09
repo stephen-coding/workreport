@@ -512,8 +512,15 @@ export class ToolRunner {
       sessionId: context.request.sessionId,
     };
     // Written before the process exists: from here on an interrupted attempt is visible.
+    // A journal that cannot be written refuses the launch instead of running blind:
+    // after a crash there would be nothing to reconcile (R03).
     // 在进程存在之前写入：此后被中断的尝试也能看到。
-    this.journal.intent(identity, launch.descriptor);
+    // 写不进日志就拒绝启动：否则崩溃后没有任何记录可供核对。
+    if (!this.journal.intent(identity, launch.descriptor)) {
+      throw new ToolFailure("RUNTIME_STORE_FAILED",
+        "无法写入执行日志（数据目录不可写或磁盘已满），已拒绝启动命令。请修复后重试。",
+        "not_executed");
+    }
     const startedAt = Date.now();
     const outcome = await this.exec(launch, timeoutSec, context);
     if (outcome.spawnError) {

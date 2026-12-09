@@ -58,11 +58,14 @@ public final class ExecutionJournal {
     }
 
     // Written before the process is spawned: from here on an interrupted attempt
-    // is visible even if the Shell dies a moment later.
+    // is visible even if the Shell dies a moment later. Returns false when the
+    // record could not be written, and the caller must then refuse to launch:
+    // the intent is a precondition, not just evidence.
     // 在启动进程之前写入：此后即使 Shell 立刻崩溃，也能看到这条被中断的尝试。
-    public void intent(ToolExecutionContext context, JsonObject execution) {
+    // 写不进时返回 false，调用方此时必须拒绝启动：意图是前置条件，不只是证据。
+    public boolean intent(ToolExecutionContext context, JsonObject execution) {
         if (context == null) {
-            return;
+            return true;
         }
         JsonObject record = base(context);
         record.addProperty("kind", "intent");
@@ -85,7 +88,7 @@ public final class ExecutionJournal {
                 record.add("envKeys", names);
             }
         }
-        append(record);
+        return append(record);
     }
 
     // Terminal observation. ``state`` uses the same vocabulary as tool/result.
@@ -210,18 +213,23 @@ public final class ExecutionJournal {
         }
     }
 
-    private void append(JsonObject record) {
+    private boolean append(JsonObject record) {
         synchronized (lock) {
             try {
                 Files.createDirectories(file.getParent());
                 String line = record.toString();
                 Files.writeString(file, line + "\n", StandardCharsets.UTF_8,
                         StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                return true;
             } catch (IOException error) {
-                // The journal is evidence, not a gate: a full disk must not make
-                // the command fail after it already ran.
-                // 日志是证据而不是门禁：磁盘满不该让已经跑完的命令变成失败。
+                // R03: an intent that cannot be written means the attempt would be
+                // invisible after a crash, so the caller must not start the command.
+                // Terminal records stay quiet instead: the command already ran and
+                // cannot be undone, and a silent miss becomes ``unknown`` by design.
+                // 意图写不进就拒绝启动（否则崩溃后无从核对）；终态写不进只能静默——
+                // 命令已经跑完无法撤回，漏写会按设计变成 unknown。
                 LOG.warn("执行日志写入失败", error);
+                return false;
             }
         }
     }

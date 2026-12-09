@@ -142,6 +142,42 @@ class TestStructuredRequests(PolicyFixture):
         self.assertEqual(INSPECT, "inspect")  # sanity: the constant is stable
         self.assertNotEqual(INSPECT, decision.category)
 
+    def test_git_positional_write_forms_need_confirmation(self):
+        # Every one of these passes a flags-only check yet writes: ``git config``
+        # rewrites the repository or the user's global config (``core.sshCommand``
+        # is remote code execution), the others create refs or remotes.
+        for request in (
+            _argv("git", "config", "core.sshCommand", "evil"),
+            _argv("git", "config", "--global", "core.sshCommand", "evil"),
+            _argv("git", "config", "--local", "user.name", "someone-else"),
+            _argv("git", "tag", "unapproved"),
+            _argv("git", "branch", "unapproved"),
+            _argv("git", "remote", "add", "origin", "https://example.invalid/x.git"),
+            _argv("git", "remote", "set-url", "origin", "https://example.invalid/y.git"),
+            _argv("git", "config", "--", "a.b", "c"),
+        ):
+            decision = self.engine().decide(request, trusted=True)
+            self.assertEqual(CONFIRM, decision.action, request.text())
+
+    def test_git_read_only_positional_forms_stay_automatic(self):
+        for request in (
+            _argv("git", "config", "--get", "user.name"),
+            _argv("git", "config", "--global", "--get", "user.name"),
+            _argv("git", "config", "user.name"),
+            _argv("git", "config", "--list"),
+            _argv("git", "branch"),
+            _argv("git", "branch", "--list"),
+            _argv("git", "branch", "-a"),
+            _argv("git", "remote"),
+            _argv("git", "remote", "-v"),
+            _argv("git", "tag", "--list"),
+            _argv("git", "status", "core"),
+            _argv("git", "diff", "--", "core/src"),
+            _argv("git", "log", "--oneline", "-n", "5"),
+        ):
+            decision = self.engine().decide(request, trusted=True)
+            self.assertEqual(AUTO, decision.action, request.text())
+
     def test_build_command_requires_an_exact_grant(self):
         request = _argv("mvn", "-q", "test")
         first = self.engine().decide(request, trusted=True, task_id="t1")

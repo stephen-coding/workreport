@@ -18,6 +18,44 @@ from agent_core.protocol import ToolCall
 
 LOGGER = logging.getLogger(__name__)
 
+# Usage keys, most specific first.  OpenAI-compatible gateways report
+# ``prompt_tokens``/``completion_tokens``; the Shells and the root budget read
+# ``in``/``out``/``total``, so the raw chunk shape must be rewritten here.
+# 端点报 prompt_tokens/completion_tokens，界面与预算只认 in/out/total。
+_USAGE_IN_KEYS = ("in", "input_tokens", "prompt_tokens", "promptEvalCount",
+                  "prompt_eval_count")
+_USAGE_OUT_KEYS = ("out", "output_tokens", "completion_tokens", "evalCount",
+                   "eval_count")
+_USAGE_TOTAL_KEYS = ("total", "total_tokens")
+
+
+def _usage_int(raw: Dict[str, Any], names) -> int:
+    for name in names:
+        value = raw.get(name)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)):
+            return int(value)
+    return 0
+
+
+def normalize_usage(raw: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Rewrite provider usage keys to the ``in``/``out``/``total`` trio.
+
+    Passing ``prompt_tokens`` straight through left the token line empty and each
+    budget reservation estimated forever, because nothing ever settled it.
+    原样透传会让用量恒为空、预留永远停在估算态，预算只看到自己的猜测。
+    """
+    if not isinstance(raw, dict):
+        return None
+    total_in = _usage_int(raw, _USAGE_IN_KEYS)
+    total_out = _usage_int(raw, _USAGE_OUT_KEYS)
+    total = _usage_int(raw, _USAGE_TOTAL_KEYS) or (total_in + total_out)
+    if not (total_in or total_out or total):
+        # Unknown shape: hand it through rather than inventing zeros.
+        return dict(raw)
+    return {"in": total_in, "out": total_out, "total": total}
+
 
 class OpenAIStreamAccumulator:
     """Accumulates one OpenAI-compatible streaming response."""
@@ -51,7 +89,7 @@ class OpenAIStreamAccumulator:
         """Consume one SSE JSON chunk; return newly arrived text tokens."""
         tokens: List[str] = []
         if chunk.get("usage"):
-            self.usage = chunk["usage"]
+            self.usage = normalize_usage(chunk["usage"])
         choices = chunk.get("choices") or []
         if not choices:
             return tokens

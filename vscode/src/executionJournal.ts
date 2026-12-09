@@ -46,10 +46,13 @@ export class ExecutionJournal {
   }
 
   // Written before the process is spawned: from here on an interrupted attempt
-  // is visible even if the shell dies a moment later.
+  // is visible even if the shell dies a moment later.  Returns ``false`` when the
+  // record could not be written, and the caller must then refuse to start the
+  // command: the intent is a precondition, not just evidence.
   // 在启动进程之前写入：此后即使 Shell 立刻崩溃，也能看到这条被中断的尝试。
-  intent(identity: JournalIdentity, execution?: Record<string, unknown>): void {
-    if (!identity?.invocationId) { return; }
+  // 写不进时返回 false，调用方此时必须拒绝启动：意图是前置条件，不只是证据。
+  intent(identity: JournalIdentity, execution?: Record<string, unknown>): boolean {
+    if (!identity?.invocationId) { return true; }
     const record: Record<string, unknown> = {
       ...base(identity),
       kind: "intent",
@@ -68,7 +71,7 @@ export class ExecutionJournal {
         record.envKeys = Object.keys(env as Record<string, unknown>).sort();
       }
     }
-    this.append(record);
+    return this.append(record);
   }
 
   // Terminal observation. ``state`` uses the same vocabulary as tool/result.
@@ -151,14 +154,19 @@ export class ExecutionJournal {
     return [...merged.values()];
   }
 
-  private append(record: Record<string, unknown>): void {
+  private append(record: Record<string, unknown>): boolean {
     try {
       mkdirSync(dirname(this.file), { recursive: true });
       appendFileSync(this.file, `${JSON.stringify(record)}\n`, "utf8");
+      return true;
     } catch {
-      // The journal is evidence, not a gate: a full disk must not make the
-      // command fail after it already ran.
-      // 日志是证据而不是门禁：磁盘满不该让已经跑完的命令变成失败。
+      // R03: an intent that cannot be written means the attempt would be
+      // invisible after a crash, so the caller must not start the command.
+      // Terminal records stay quiet instead: the command already ran and
+      // cannot be undone, and a silent miss becomes ``unknown`` by design.
+      // 意图写不进就拒绝启动（否则崩溃后无从核对）；终态写不进只能静默——
+      // 命令已经跑完无法撤回，漏写会按设计变成 unknown。
+      return false;
     }
   }
 

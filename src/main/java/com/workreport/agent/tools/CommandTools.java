@@ -137,9 +137,14 @@ public final class CommandTools {
     private ToolResult execute(Launch launch, JsonObject execution, Path cwd, int timeoutSec) {
         ToolExecutionContext context = ToolExecutionContext.current();
         // Intent first: an attempt that dies between these two writes is reported
-        // as unknown after a restart instead of disappearing.
+        // as unknown after a restart instead of disappearing. A journal that cannot
+        // be written refuses the launch: running blind leaves nothing to reconcile.
         // 先写意图：两次写入之间崩溃的尝试会在重启后报为 unknown，而不是消失。
-        journal.intent(context, executionDescriptor(launch, execution, cwd));
+        // 写不进日志就拒绝启动：否则崩溃后没有任何记录可供核对。
+        if (!journal.intent(context, executionDescriptor(launch, execution, cwd))) {
+            return ToolResult.fail("RUNTIME_STORE_FAILED", "not_executed",
+                    "无法写入执行日志（数据目录不可写或磁盘已满），已拒绝启动命令。请修复后重试。");
+        }
         long startedAt = System.currentTimeMillis();
         CommandProcess.Result result;
         try {

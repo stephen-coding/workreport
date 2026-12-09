@@ -34,7 +34,13 @@ from agent_core.agent.policy import (
     PolicyEngine,
     config_digest,
 )
-from agent_core.agent.runtime_store import RuntimeStore, RuntimeStoreError, kind_for_tool
+from agent_core.agent.runtime_store import (
+    SETTLED_STATES,
+    UNKNOWN_STATE,
+    RuntimeStore,
+    RuntimeStoreError,
+    kind_for_tool,
+)
 from agent_core.agent.search import SessionSearch
 from agent_core.agent.session import Session, SessionManager, make_title
 from agent_core.agent.store import SessionStore
@@ -516,11 +522,15 @@ class RpcServer:
         return getattr(self, "trust", None)
 
     def _trust_managed(self) -> bool:
-        """True when the Shell speaks the trust contract.
+        """True when the Shell explicitly advertises the trust contract.
 
-        A legacy Shell never sent ``workspace/trust``; enforcing restricted mode
-        against it would silently disable indexing and inline completion for
-        users who simply run an older build.
+        This is no longer a security switch: a Shell that never sent
+        ``workspace/trust`` cannot vouch for the workspace, so every trust gate
+        treats it as restricted (fail-closed).  It is only used where the Core
+        *adds* evidence (verification records, input manifests), and a legacy
+        Shell simply gets no extra bookkeeping instead of being trusted.
+        旧 Shell 不能代表工作区作出信任结论，因此不再免于限制；此开关仅用于决定是否
+        额外记录证据（验证记录、输入清单）。
         """
         return (self._trust() is not None
                 and TRUST_CAPABILITY in getattr(self, "_shell_capabilities", set()))
@@ -528,7 +538,7 @@ class RpcServer:
     def _index_block_reason(self) -> Optional[str]:
         """Gate passed to the code index: reason text, or None when allowed."""
         trust = self._trust()
-        if trust is None or not self._trust_managed() or trust.can_index():
+        if trust is None or trust.can_index():
             return None
         return "当前工作区处于受限模式（未授予信任），语义索引与代码检索已禁用。"
 
@@ -757,7 +767,7 @@ class RpcServer:
             return received
         if intent is not None:
             getattr(self, "_invocation_intents", {}).pop(key, None)
-            self._settle_invocation(params, intent)
+        self._settle_invocation(params, intent, key)
         return received
 
     # --------------------------------------------------------- verification
@@ -791,8 +801,31 @@ class RpcServer:
         pending[invocation] = entry
 
     def _settle_invocation(self, params: Dict[str, Any],
-                           intent: Optional[Dict[str, Any]]) -> None:
-        """Post-result bookkeeping: evidence for checks, staleness for edits."""
+                           intent: Optional[Dict[str, Any]],
+                           invocation_id: str = "") -> None:
+        """Post-result bookkeeping: durable settlement, evidence, staleness.
+
+        The runtime row has to be settled here and not only during reconciliation:
+        the intent was made durable *before* the effect boundary, so leaving it
+        unresolved would keep every tool call looking unproven and block deleting
+        the conversation that owns it.
+        意图在执行前已落盘，正常结果也必须在这里结算，否则每次调用都永远悬空。
+        """
+        store = self._runtime_store()
+        if store is not None and invocation_id:
+            state = str(params.get("state")
+                        or ("succeeded" if params.get("ok") is True else "failed"))
+            if state not in SETTLED_STATES and state != UNKNOWN_STATE:
+                state = "failed"
+            refs = params.get("changeRefs")
+            try:
+                store.settle_invocation(
+                    invocation_id, state,
+                    [str(value) for value in refs] if isinstance(refs, list) else [])
+            except RuntimeStoreError:
+                # Keeping it unresolved is the honest outcome; never claim completion.
+                # 写不进就保持未决，不能谎称已完成。
+                LOGGER.warning("failed to settle invocation %s", invocation_id)
         if not intent:
             return
         task_id = str(intent.get("taskId") or params.get("taskId") or "")
@@ -891,7 +924,7 @@ class RpcServer:
     async def _run_inline(self, req_id: Any, params: Dict[str, Any]) -> None:
         """Answer one ghost-text request; never raises into the dispatch loop."""
         trust = self._trust()
-        if trust is not None and self._trust_managed() and not trust.can_inline_complete():
+        if trust is not None and not trust.can_inline_complete():
             # Restricted mode: no project code goes into a completion prompt.
             # 受限模式：项目代码不会进入补全提示词。
             self._send(make_response(req_id, {"text": "", "skipped": "untrusted"}))
@@ -1026,9 +1059,11 @@ class RpcServer:
     async def _refresh_mcp(self) -> None:
         # A restricted workspace starts no MCP server: those processes come from
         # project-supplied config, so the host's trust answer must come first.
-        # 受限工作区不启动 MCP：进程来自项目提供的配置，必须先有信任结论。
+        # A Shell that never advertised trust cannot give that answer either.
+        # 受限工作区不启动 MCP：进程来自项目提供的配置，必须先有信任结论；
+        # 未声明信任合约的旧 Shell 同样拿不到这个结论，因此按受限处理。
         trust = self._trust()
-        if trust is not None and self._trust_managed() and not trust.is_trusted():
+        if trust is not None and not trust.is_trusted():
             self._mcp_deferred = True
             LOGGER.info("MCP refresh deferred: workspace is restricted")
             return
@@ -1576,10 +1611,11 @@ class RpcServer:
         # 2) Terminal policy: structured request, trust-bound automatic authority.
         # 终端命令走结构化策略，自动权限仅在受信任工作区中存在。
         trust = self._trust()
-        if (call.name in PROJECT_READ_TOOLS and trust is not None and self._trust_managed()
+        if (call.name in PROJECT_READ_TOOLS and trust is not None
                 and not trust.can_read_project()):
-            # Restricted mode: project source does not go into a prompt.
-            # 受限模式：项目源码不进入提示词。
+            # Restricted mode: project source does not go into a prompt.  A Shell
+            # that never advertised trust counts as restricted here too.
+            # 受限模式：项目源码不进入提示词；未声明信任合约的 Shell 同样按受限处理。
             return ToolResult(
                 tool_call_id=call.id, ok=False, error_code=ErrorCode.TRUST_REQUIRED,
                 error=("当前工作区处于受限模式（未授予信任），无法读取项目文件。"

@@ -120,6 +120,11 @@ class OpenAICompatProvider(LLMProvider):
                 await on_token(visible)
 
         async def attempt() -> OpenAIStreamAccumulator:
+            ledger = getattr(self, "_budget_ledger", None)
+            if ledger is not None:
+                # One reservation per real request, taken as it leaves the process.
+                # 每次真正发出的请求各取一条预留。
+                ledger.dispatch()
             async with httpx.AsyncClient(timeout=HTTP_TIMEOUT,
                                          transport=self._transport) as client:
                 try:
@@ -136,14 +141,22 @@ class OpenAICompatProvider(LLMProvider):
                     self._warn_once(tools_key)
                     body.pop("tools", None)
                     body.pop("tool_choice", None)
+                    if ledger is not None:
+                        # A 400/422 refusal never ran the model: free the hold of the
+                        # rejected request, then bill the plain-chat retry on its own.
+                        # 400/422 是端点明确拒绝，模型未运行，不可能产生 token 计费。
+                        ledger.abandon()
+                        ledger.dispatch()
                     return await self._stream(client, url, headers, body, emit, on_reasoning)
 
         # Connect failures and 429/5xx are retried only before the first token.
         # 只在首个 token 之前重试连接失败与 429/5xx。
+        ledger = getattr(self, "_budget_ledger", None)
         accumulator = await run_with_retries(
             attempt,
             lambda: delivered,
             lambda exc, retries: describe_failure(exc, url, config.model, retries),
+            abandoned=(ledger.abandon if ledger is not None else None),
         )
 
         for visible in guard.flush():

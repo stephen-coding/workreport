@@ -24,7 +24,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from agent_core.protocol import ErrorCode, RpcError
 
@@ -206,12 +206,53 @@ class BudgetRegistry:
         return budget.payload() if budget is not None else None
 
 
+class _AttemptLedger:
+    """One reservation per real transport dispatch inside a single call.
+
+    The provider reports every dispatch through this object, so a retry or a
+    tool-definition fallback is billed separately instead of hiding inside one
+    reservation taken before the whole ``chat_stream``.
+    每次真正发出的 HTTP 请求各占一条预留；重试与回退不再共用一个额度。
+    """
+
+    def __init__(self, budget: RootBudget, agent_id: str, estimated_in: int,
+                 requested_out: int) -> None:
+        self._budget = budget
+        self._agent_id = agent_id
+        self._estimated_in = estimated_in
+        self._requested_out = requested_out
+        self._ids: List[str] = []
+        self._dispatched = 0
+
+    def dispatch(self) -> None:
+        """Called right before a request leaves the process."""
+        self._dispatched += 1
+        self._ids.append(self._budget.reserve(
+            self._estimated_in, self._requested_out, self._agent_id).request_id)
+
+    def abandon(self) -> None:
+        """That attempt provably never billed: free the hold it took."""
+        if self._ids:
+            self._budget.release(self._ids.pop())
+
+    def settle(self, reported_in: int, reported_out: int) -> None:
+        """The delivered attempt carries the reported usage."""
+        if self._ids:
+            self._budget.settle(self._ids[-1], reported_in, reported_out)
+
+    def ensure_dispatch(self) -> None:
+        """A provider that reports nothing is billed as one dispatch."""
+        if not self._dispatched:
+            self.dispatch()
+
+
 class BudgetedProvider:
-    """Provider proxy that reserves the request before dispatch and settles once.
+    """Provider proxy that reserves per dispatch and settles once.
 
     The reservation is created at the transport boundary, so it covers the main
     agent, subagents, team members and retries without the parent adding child
-    totals a second time.
+    totals a second time.  Providers that support it report each dispatch
+    through ``_budget_ledger``; the rest fall back to a single reservation.
     """
 
     def __init__(self, provider: Any, budget: RootBudget, task_id: str = "",
@@ -235,16 +276,27 @@ class BudgetedProvider:
             requested_out = max(1, int(getattr(config, "max_tokens", 0) or 0))
         except (TypeError, ValueError):
             requested_out = 1
-        reservation = self._budget.reserve(estimated_in, requested_out, self._agent_id)
-        result = await self._provider.chat_stream(
-            messages, tools=tools, config=config, on_token=on_token,
-            on_tool_call=on_tool_call, on_reasoning=on_reasoning)
+        ledger = _AttemptLedger(self._budget, self._agent_id, estimated_in, requested_out)
+        provider = self._provider
+        previous = getattr(provider, "_budget_ledger", None)
+        setattr(provider, "_budget_ledger", ledger)
+        try:
+            result = await provider.chat_stream(
+                messages, tools=tools, config=config, on_token=on_token,
+                on_tool_call=on_tool_call, on_reasoning=on_reasoning)
+        except BaseException:
+            # A provider that reports nothing still sent one request.
+            ledger.ensure_dispatch()
+            raise
+        finally:
+            setattr(provider, "_budget_ledger", previous)
+        ledger.ensure_dispatch()
         usage = getattr(result, "usage", None) or {}
         reported_in = int(usage.get("in") or 0)
         reported_out = int(usage.get("out") or 0)
         if reported_in or reported_out or int(usage.get("total") or 0):
-            self._budget.settle(reservation.request_id,
-                                reported_in, reported_out or int(usage.get("total") or 0) - reported_in)
+            ledger.settle(reported_in,
+                          reported_out or int(usage.get("total") or 0) - reported_in)
         # No usage in the response: the reservation stays held and is reported as
         # estimated, because an attempt that never named its cost is not free.
         # 端点不报用量时保留预留：一次没报成本的调用不等于免费。

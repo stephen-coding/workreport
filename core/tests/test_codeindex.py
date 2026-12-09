@@ -3,6 +3,7 @@
 import asyncio
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -92,6 +93,93 @@ class TestStore(IndexFixture):
     def _read(self, relative):
         with open(os.path.join(self.project, relative), encoding="utf-8") as handle:
             return handle.read()
+
+
+# The shape written by 3.4: ``code_files`` still keyed by (project_path, path)
+# and neither chunks nor files knowing about generations.
+LEGACY_SCHEMA = """
+CREATE TABLE code_meta (
+  project_path TEXT NOT NULL,
+  key TEXT NOT NULL,
+  value TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (project_path, key)
+);
+CREATE TABLE code_files (
+  project_path TEXT NOT NULL,
+  path TEXT NOT NULL,
+  file_hash TEXT NOT NULL,
+  updated_at INTEGER,
+  PRIMARY KEY (project_path, path)
+);
+CREATE TABLE code_chunks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_path TEXT NOT NULL,
+  path TEXT NOT NULL,
+  lang TEXT,
+  symbol TEXT NOT NULL DEFAULT '',
+  start_line INTEGER NOT NULL,
+  end_line INTEGER NOT NULL,
+  file_hash TEXT NOT NULL,
+  text TEXT NOT NULL,
+  vector BLOB NOT NULL,
+  dim INTEGER NOT NULL,
+  model TEXT NOT NULL,
+  updated_at INTEGER
+);
+"""
+
+
+class TestLegacyMigration(IndexFixture):
+    """A database written by 3.4 must keep working after the upgrade.
+
+    ``ALTER TABLE ADD COLUMN`` cannot widen a primary key, so the upgrade has to
+    rebuild ``code_files``; otherwise the first indexed write raises
+    "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint".
+    """
+
+    def _legacy_db(self):
+        path = os.path.join(self.data, "index.db")
+        os.makedirs(self.data, exist_ok=True)
+        connection = sqlite3.connect(path)
+        connection.executescript(LEGACY_SCHEMA)
+        connection.execute(
+            "INSERT INTO code_files(project_path, path, file_hash, updated_at) "
+            "VALUES(?,?,?,?)", (self.project, "src/alpha.py", "h1", 1))
+        connection.execute(
+            "INSERT INTO code_meta(project_path, key, value) VALUES(?,?,?)",
+            (self.project, "active_generation", "1"))
+        connection.commit()
+        connection.close()
+        return path
+
+    def _read(self, relative):
+        with open(os.path.join(self.project, relative), encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_the_old_primary_key_is_rebuilt_and_rows_survive(self):
+        store = CodeStore(self._legacy_db())
+        with store._connect() as connection:
+            key = store._primary_key(connection, "code_files")
+        self.assertEqual(["project_path", "path", "generation"], key)
+        self.assertEqual({"src/alpha.py": "h1"}, store.file_hashes(self.project))
+
+    def test_writes_to_an_upgraded_database_succeed(self):
+        store = CodeStore(self._legacy_db())
+        chunks = chunk_file("src/alpha.py", self._read("src/alpha.py"))
+        for digest in ("h2", "h3"):
+            store.replace_file(self.project, "src/alpha.py", digest, "python",
+                               chunks, [[1.0, 0.0] for _ in chunks], "fake-embed")
+        self.assertEqual({"src/alpha.py": "h3"}, store.file_hashes(self.project))
+        self.assertTrue(store.search(self.project, [1.0, 0.0], "fake-embed"))
+
+    def test_reopening_an_upgraded_database_is_idempotent(self):
+        path = self._legacy_db()
+        CodeStore(path)
+        store = CodeStore(path)
+        with store._connect() as connection:
+            key = store._primary_key(connection, "code_files")
+        self.assertEqual(["project_path", "path", "generation"], key)
+        self.assertEqual({"src/alpha.py": "h1"}, store.file_hashes(self.project))
 
 
 class TestServiceBuild(IndexFixture):

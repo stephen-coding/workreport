@@ -7,7 +7,7 @@ name the phase, the endpoint and what to try next.
 """
 
 import asyncio
-from typing import Awaitable, Callable, TypeVar
+from typing import Awaitable, Callable, Optional, TypeVar
 
 import httpx
 
@@ -99,6 +99,19 @@ def is_retryable(exc: Exception) -> bool:
                             httpx.PoolTimeout, httpx.ReadTimeout))
 
 
+def definitely_unsent(exc: Exception) -> bool:
+    """True when no endpoint could have charged for this attempt.
+
+    A connect/pool failure never left the process, and a 429/5xx was refused
+    before the model ran.  A read timeout is *not* in this list: the request was
+    delivered, so its cost stays uncertain and its reservation stays held.
+    连接失败与 429/5xx 是明确未计费的；读超时已经送达，预留不能当作零。
+    """
+    if isinstance(exc, RetryableStatus):
+        return True
+    return isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+
+
 def describe_failure(exc: Exception, url: str, model: str, retries: int) -> RpcError:
     """Build the final error, noting how many automatic retries were spent."""
     if isinstance(exc, RetryableStatus):
@@ -115,8 +128,14 @@ def describe_failure(exc: Exception, url: str, model: str, retries: int) -> RpcE
 
 async def run_with_retries(attempt: Callable[[], Awaitable[T]],
                            started: Callable[[], bool],
-                           describe: Callable[[Exception, int], RpcError]) -> T:
-    """Run one streaming attempt, retrying only failures that produced no output."""
+                           describe: Callable[[Exception, int], RpcError],
+                           abandoned: Optional[Callable[[], None]] = None) -> T:
+    """Run one streaming attempt, retrying only failures that produced no output.
+
+    ``abandoned`` is told about every attempt whose request provably never
+    reached the endpoint, so the per-dispatch budget hold can be released
+    instead of standing in as a charge that never happened.
+    """
     retries = 0
     while True:
         try:
@@ -127,9 +146,16 @@ async def run_with_retries(attempt: Callable[[], Awaitable[T]],
                 # explanation (httpcore's message is empty).
                 # 不可重试的传输错误也要给出可读文案：httpcore 的异常信息是空的。
                 if isinstance(exc, httpx.TransportError):
+                    if abandoned is not None and definitely_unsent(exc):
+                        abandoned()
                     raise describe(exc, 0) from exc
                 raise
             if started() or retries >= MAX_RETRIES:
+                # Nothing was rendered, and a refused request costs nothing either.
+                if not started() and abandoned is not None and definitely_unsent(exc):
+                    abandoned()
                 raise describe(exc, retries) from exc
+            if abandoned is not None and definitely_unsent(exc):
+                abandoned()
             await asyncio.sleep(BACKOFF_SEC[retries])
             retries += 1

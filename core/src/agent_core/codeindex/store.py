@@ -33,6 +33,20 @@ try:  # pragma: no cover - depends on the runtime environment
 except Exception:  # ImportError / broken wheel
     _np = None
 
+# The ``code_files`` shape is needed twice — for a fresh database and for the
+# 3.4 rebuild — so it lives in one template that cannot drift from either use.
+_CODE_FILES_SCHEMA = """CREATE TABLE IF NOT EXISTS {name} (
+  project_path TEXT NOT NULL,
+  path TEXT NOT NULL,
+  file_hash TEXT NOT NULL,
+  generation INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER,
+  PRIMARY KEY (project_path, path, generation)
+)"""
+
+# Compared with ``PRAGMA table_info`` order, so the list must match the DDL.
+_CODE_FILES_KEY = ["project_path", "path", "generation"]
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS code_meta (
   project_path TEXT NOT NULL,
@@ -40,14 +54,7 @@ CREATE TABLE IF NOT EXISTS code_meta (
   value TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (project_path, key)
 );
-CREATE TABLE IF NOT EXISTS code_files (
-  project_path TEXT NOT NULL,
-  path TEXT NOT NULL,
-  file_hash TEXT NOT NULL,
-  generation INTEGER NOT NULL DEFAULT 1,
-  updated_at INTEGER,
-  PRIMARY KEY (project_path, path, generation)
-);
+""" + _CODE_FILES_SCHEMA.format(name="code_files") + """;
 CREATE TABLE IF NOT EXISTS code_chunks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project_path TEXT NOT NULL,
@@ -65,8 +72,6 @@ CREATE TABLE IF NOT EXISTS code_chunks (
   model TEXT NOT NULL,
   updated_at INTEGER
 );
-CREATE INDEX IF NOT EXISTS idx_code_chunks_path ON code_chunks(project_path, path, generation);
-CREATE INDEX IF NOT EXISTS idx_code_chunks_model ON code_chunks(project_path, model, generation);
 CREATE TABLE IF NOT EXISTS code_generations (
   project_path TEXT NOT NULL,
   generation INTEGER NOT NULL,
@@ -76,6 +81,14 @@ CREATE TABLE IF NOT EXISTS code_generations (
   published_at INTEGER,
   PRIMARY KEY (project_path, generation)
 );
+"""
+
+# Indexes reference ``generation``, so they are created only after ``_migrate``
+# added that column to a 3.4 database; building them first fails with
+# "no such column: generation".
+INDEX_SCHEMA = """
+CREATE INDEX IF NOT EXISTS idx_code_chunks_path ON code_chunks(project_path, path, generation);
+CREATE INDEX IF NOT EXISTS idx_code_chunks_model ON code_chunks(project_path, model, generation);
 """
 
 # FTS5 keeps lexical retrieval fast and bounded.  It is created separately so an
@@ -122,6 +135,7 @@ class CodeStore:
         with self._connect() as connection:
             connection.executescript(SCHEMA)
             self._migrate(connection)
+            connection.executescript(INDEX_SCHEMA)
             try:
                 connection.executescript(FTS_SCHEMA)
                 self.fts_available = True
@@ -134,7 +148,7 @@ class CodeStore:
         return connection
 
     def _migrate(self, connection: sqlite3.Connection) -> None:
-        """Add generation/content columns to a database written by 3.4 or earlier."""
+        """Bring a database written by 3.4 or earlier to the current schema."""
         for table, column, ddl in (
                 ("code_files", "generation", "INTEGER NOT NULL DEFAULT 1"),
                 ("code_chunks", "generation", "INTEGER NOT NULL DEFAULT 1"),
@@ -142,10 +156,41 @@ class CodeStore:
             info = {row[1] for row in connection.execute("PRAGMA table_info(%s)" % table)}
             if column not in info:
                 connection.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, ddl))
+        # ``ALTER TABLE ADD COLUMN`` cannot widen a primary key, so a 3.4 table
+        # keeps ``(project_path, path)`` and every later upsert fails with
+        # "ON CONFLICT clause does not match any PRIMARY KEY".  Rebuild it.
+        # 旧库的主键改不了，必须重建表；否则升级后的首次写入就报错。
+        if self._primary_key(connection, "code_files") != _CODE_FILES_KEY:
+            self._rebuild_code_files(connection)
         # Older rows have no generation recorded; they belong to generation 1.
         connection.execute(
             "INSERT OR IGNORE INTO code_meta(project_path, key, value) "
             "SELECT DISTINCT project_path, 'active_generation', '1' FROM code_files")
+
+    @staticmethod
+    def _primary_key(connection: sqlite3.Connection, table: str) -> List[str]:
+        """Primary-key columns in declaration order (empty when there is none)."""
+        rows = connection.execute("PRAGMA table_info(%s)" % table).fetchall()
+        keyed = sorted((int(row[5] or 0), str(row[1])) for row in rows if int(row[5] or 0))
+        return [name for _, name in keyed]
+
+    def _rebuild_code_files(self, connection: sqlite3.Connection) -> None:
+        """Recreate ``code_files`` with the three-column key, keeping the rows.
+
+        Everything runs on the caller's connection, so a failure rolls the whole
+        migration back and the old table (with its data) remains readable.
+        整个迁移在调用方事务里，失败则回滚，旧表旧数据仍可读。
+        """
+        connection.execute("DROP TABLE IF EXISTS code_files_migrated")
+        connection.execute(_CODE_FILES_SCHEMA.format(name="code_files_migrated"))
+        connection.execute(
+            "INSERT OR REPLACE INTO code_files_migrated"
+            "(project_path, path, file_hash, generation, updated_at) "
+            "SELECT project_path, path, file_hash, COALESCE(generation, 1), updated_at "
+            "FROM code_files")
+        connection.execute("DROP TABLE code_files")
+        connection.execute("ALTER TABLE code_files_migrated RENAME TO code_files")
+        LOGGER.info("code index: code_files rebuilt with (project_path, path, generation)")
 
     # -------------------------------------------------------------- generations
 

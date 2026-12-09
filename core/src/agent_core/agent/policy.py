@@ -68,27 +68,39 @@ _VERSION_ARGV = {
     "git": [["--version"]],
 }
 
-# Constrained read-only Git inspection.  Flags are an allowlist; anything else
-# (``--output``, ``--no-index``, ``-c core.pager=...``) falls out of the profile
-# and needs a per-attempt confirmation.
+# Constrained read-only Git inspection.  Both halves of the argv are checked:
+# the flags (``--output``, ``--no-index``, ``-c core.pager=...`` fall out of the
+# profile) *and* the positionals, because ``git config core.sshCommand evil``
+# passes a flag-only check and rewrites the repository config.  The second tuple
+# element names the positional rule, resolved through ``_GIT_POSITIONAL``.
 _GIT_INSPECT_SUBCOMMANDS = {
-    "status": {None, "--short", "--porcelain", "--porcelain=v1", "--branch",
-               "--untracked-files=no"},
-    "diff": {None, "--stat", "--name-only", "--name-status", "--shortstat",
-             "--cached", "--staged", "--no-color", "--"},
-    "log": {None, "--oneline", "--stat", "--name-only", "--no-color", "-n",
-            "--max-count", "--since", "--until", "--author", "--pretty=oneline"},
-    "show": {None, "--stat", "--oneline", "--name-only", "--no-color"},
-    "branch": {None, "-a", "--all", "-r", "--remotes", "-v", "--verbose",
-               "--show-current", "--list"},
-    "rev-parse": {None, "--show-toplevel", "--abbrev-ref", "--short", "--verify",
-                  "--is-inside-work-tree"},
-    "describe": {None, "--tags", "--always", "--long", "--dirty"},
-    "ls-files": {None, "--modified", "--others", "--exclude-standard", "--cached"},
-    "remote": {None, "-v", "--verbose"},
-    "config": {None, "--get", "--list", "-l", "--local", "--global"},
-    "tag": {None, "--list"},
+    "status": ({None, "--short", "--porcelain", "--porcelain=v1", "--branch",
+                "--untracked-files=no"}, "paths"),
+    "diff": ({None, "--stat", "--name-only", "--name-status", "--shortstat",
+              "--cached", "--staged", "--no-color"}, "paths"),
+    "log": ({None, "--oneline", "--stat", "--name-only", "--no-color", "-n",
+             "--max-count", "--since", "--until", "--author", "--pretty=oneline"},
+            "paths"),
+    "show": ({None, "--stat", "--oneline", "--name-only", "--no-color"}, "paths"),
+    "rev-parse": ({None, "--show-toplevel", "--abbrev-ref", "--short", "--verify",
+                   "--is-inside-work-tree"}, "paths"),
+    "describe": ({None, "--tags", "--always", "--long", "--dirty"}, "paths"),
+    "ls-files": ({None, "--modified", "--others", "--exclude-standard", "--cached"},
+                 "paths"),
+    # Positionals of these four are the write itself, so only the bare listing
+    # form or an explicit read flag may run automatically.
+    "branch": ({None, "-a", "--all", "-r", "--remotes", "-v", "--verbose",
+                "--show-current", "--list"}, "none"),
+    "remote": ({None, "-v", "--verbose"}, "none"),
+    "tag": ({None, "--list", "-l"}, "none"),
+    "config": ({None, "--get", "--list", "-l", "--local", "--global"}, "max1"),
 }
+
+# How many positional arguments a read-only subcommand may carry.
+# ``paths`` is unlimited (a path or revision only narrows a read), ``max1`` is
+# the ``git config <key>`` read form, and ``none`` covers subcommands whose
+# first positional argument is already the write (``git tag v1``).
+_GIT_POSITIONAL = {"paths": -1, "max1": 1, "none": 0}
 
 # Git settings that execute code or a pager.  Forced off for automatic profiles
 # so a repository's own configuration cannot turn ``git diff`` into a shell.
@@ -422,12 +434,18 @@ def _git_inspect(args: List[str]) -> Optional[List[str]]:
     if not args:
         return None
     sub = args[0]
-    allowed = _GIT_INSPECT_SUBCOMMANDS.get(sub)
-    if allowed is None:
+    profile = _GIT_INSPECT_SUBCOMMANDS.get(sub)
+    if profile is None:
         return None
-    rest = args[1:]
-    for token in rest:
-        if token.startswith("-"):
+    allowed, positional_rule = profile
+    limit = _GIT_POSITIONAL[positional_rule]
+    positional = 0
+    after_separator = False
+    for token in args[1:]:
+        if not after_separator and token == "--":
+            after_separator = True
+            continue
+        if not after_separator and token.startswith("-"):
             if token in allowed:
                 continue
             # ``-n5`` / ``--max-count=5`` style numeric forms stay inside the profile.
@@ -437,6 +455,12 @@ def _git_inspect(args: List[str]) -> Optional[List[str]]:
             if sub == "log" and re.fullmatch(r"-n\d{1,4}", token):
                 continue
             return None
+        positional += 1
+    if limit >= 0 and positional > limit:
+        # The positional form is the write itself (``git config k v``, ``git tag v1``,
+        # ``git remote add origin ...``): leave it to a per-attempt confirmation.
+        # 位置参数就是写操作本身：退回逐次确认，不能自动执行。
+        return None
     return list(args)
 
 

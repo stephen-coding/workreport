@@ -29,7 +29,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 LOGGER = logging.getLogger(__name__)
 
@@ -154,6 +154,29 @@ def command_digest(profile: VerificationProfile) -> str:
     return hashlib.sha256(text.encode("utf-8", "ignore")).hexdigest()[:16]
 
 
+def _attempt_key(record: Dict[str, Any], index: int) -> Tuple[float, int]:
+    """Order two records of one profile; insertion order breaks clock ties.
+
+    Windows timers can report the same ``time.time()`` for two records written
+    inside one tick, which would make a rerun look older than the run it just
+    replaced.  The store's row id (or, for fakes, the position) settles it.
+    """
+    stamp = 0.0
+    for key in ("endedAt", "startedAt"):
+        try:
+            value = float(record.get(key) or 0)
+        except (TypeError, ValueError):
+            continue
+        if value:
+            stamp = value
+            break
+    try:
+        order = int(record.get("row_id") or 0)
+    except (TypeError, ValueError):
+        order = 0
+    return stamp, order or index
+
+
 class VerificationService:
     """Builds factual records and answers "what is the verification state?"."""
 
@@ -248,6 +271,13 @@ class VerificationService:
     # ------------------------------------------------------------------ status
 
     def status_for(self, task_id: str) -> str:
+        """Aggregate the current attempt of every profile; all of them must pass.
+
+        A green ``unit`` run says nothing about a red ``integration`` one, so
+        "some check passed" is not "the task is verified".  Records arrive
+        newest first, so the first one seen per profile is its current attempt;
+        a rerun replaces the older outcome instead of being added to it.
+        """
         if self.store is None:
             return UNVERIFIED
         try:
@@ -256,14 +286,25 @@ class VerificationService:
             return INCONCLUSIVE
         if not records:
             return UNVERIFIED
-        statuses = [str(record.get("status") or "") for record in records]
-        if PASSED in statuses:
-            return PASSED
+        current: Dict[str, Dict[str, Any]] = {}
+        seen_at: Dict[str, Tuple[float, int]] = {}
+        for index, record in enumerate(records):
+            profile_id = str(record.get("profileId") or "")
+            key = _attempt_key(record, index)
+            if profile_id in seen_at and key <= seen_at[profile_id]:
+                continue
+            seen_at[profile_id] = key
+            current[profile_id] = record
+        statuses = [str(record.get("status") or "") for record in current.values()]
         if FAILED in statuses:
             return FAILED
         if STALE in statuses:
             return STALE
-        return INCONCLUSIVE
+        if any(status != PASSED for status in statuses):
+            # inconclusive / unexecuted / missing evidence never upgrades to passed.
+            # 待定、未执行或证据缺失都不能升级为通过。
+            return INCONCLUSIVE
+        return PASSED
 
     def invalidate(self, reason: str, task_id: str = "") -> int:
         """Manual edits, Undo, config changes and dirty buffers call this."""

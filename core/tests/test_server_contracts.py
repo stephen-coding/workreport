@@ -6,11 +6,11 @@ import tempfile
 import unittest
 
 from agent_core.agent.budget import BudgetRegistry
-from agent_core.agent.runtime_store import RuntimeStore
+from agent_core.agent.runtime_store import RuntimeStore, RuntimeStoreError
 from agent_core.agent.trust import RESTRICTED, TRUSTED, TRUST_CAPABILITY, TrustService
 from agent_core.agent.verification import VerificationProfile, VerificationService
 from agent_core.agent.working_set import WorkingSetRegistry
-from agent_core.protocol import ChatConfig
+from agent_core.protocol import ChatConfig, ErrorCode, ToolCall, ToolDef, ToolResult
 from agent_core.rpc.server import (
     NAVIGATION_CAPABILITY,
     VERIFICATION_CAPABILITY,
@@ -43,9 +43,15 @@ class FakeGrants(object):
 class FakeExecutions(object):
     def __init__(self, received=True):
         self.received = received
+        self.invoked = 0
+        self.pending = {}
 
     def result(self, params):
         return {"received": self.received}
+
+    async def invoke(self, call, tool_def, payload):
+        self.invoked += 1
+        return ToolResult(tool_call_id=call.id, ok=True, content="ok")
 
 
 class FakeIndex(object):
@@ -115,10 +121,13 @@ class TestCapabilities(ServerCase):
         self.server._sync_navigation_tool()
         self.assertIsNone(self.server.tools.get("code_navigation"))
 
-    def test_legacy_shell_is_not_subject_to_restricted_mode(self):
+    def test_a_shell_without_the_trust_contract_is_held_to_the_same_gate(self):
+        # R02: a Shell that never sent ``workspace/trust`` cannot vouch for the
+        # workspace, so it is treated as restricted instead of silently exempt.
+        # 未声明信任合约的 Shell 不能代表工作区授信，按受限处理而不是豁免。
         server = self._server(capabilities=set(), trusted=False)
         self.assertFalse(server._trust_managed())
-        self.assertIsNone(server._index_block_reason())
+        self.assertIn("受限模式", server._index_block_reason())
 
     def test_restricted_managed_workspace_blocks_the_index(self):
         server = self._server(trusted=False)
@@ -155,10 +164,116 @@ class TestMcpTrustGate(ServerCase):
         self.assertEqual(server.mcp.refreshes, 1)
         self.assertFalse(server._mcp_deferred)
 
-    def test_legacy_shell_keeps_its_mcp_servers(self):
+    def test_a_shell_without_the_trust_contract_starts_no_mcp_server(self):
+        # Same fail-closed rule as the index gate: no trust answer, no process.
         server = self._with_mcp(capabilities=set(), trusted=False)
         asyncio.run(server._refresh_mcp())
-        self.assertEqual(server.mcp.refreshes, 1)
+        self.assertEqual(server.mcp.refreshes, 0)
+        self.assertTrue(server._mcp_deferred)
+
+
+class TestInlineTrustGate(ServerCase):
+
+    def _inline(self, server):
+        sent = []
+        server._send = sent.append
+        asyncio.run(server._run_inline(1, {"prefix": "int x =", "suffix": ";",
+                                           "language": "java", "maxTokens": 8}))
+        return sent
+
+    def test_a_shell_without_the_trust_contract_gets_no_completion(self):
+        sent = self._inline(self._server(capabilities=set(), trusted=False))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual("untrusted", sent[0]["result"].get("skipped"))
+        self.assertEqual("", sent[0]["result"].get("text"))
+
+    def test_a_restricted_managed_workspace_gets_no_completion(self):
+        sent = self._inline(self._server(trusted=False))
+        self.assertEqual("untrusted", sent[0]["result"].get("skipped"))
+
+
+class TestProjectReadTrustGate(ServerCase):
+
+    def _invoke(self, server, name="read_file"):
+        async def handler(call):
+            return ToolResult(tool_call_id=call.id, ok=True, content="secret")
+
+        server.tools.register(ToolDef(name=name, description="read"), handler)
+        return asyncio.run(server._invoke_shell_tool(
+            ToolCall(id="c1", name=name, arguments={"path": "a.java"})))
+
+    def test_a_shell_without_the_trust_contract_cannot_read_project_files(self):
+        server = self._server(capabilities=set(), trusted=False)
+        result = self._invoke(server)
+        self.assertFalse(result.ok)
+        self.assertEqual(ErrorCode.TRUST_REQUIRED, result.error_code)
+        self.assertEqual(0, server.executions.invoked)
+
+    def test_a_trusted_workspace_reads_project_files_normally(self):
+        result = self._invoke(self.server)
+        self.assertTrue(result.ok)
+        self.assertEqual(1, self.server.executions.invoked)
+
+
+class TestInvocationSettlement(ServerCase):
+    """A normal result must settle the durable row it was announced for.
+
+    Without this the intent written *before* the effect boundary stays
+    unresolved forever, which makes every tool call look unproven and blocks
+    deleting the conversation that owns it.
+    """
+
+    def _intent(self, invocation="inv1", task="t1", name="read_file"):
+        self.server.runtime.begin_task(task, "s1", "读一个文件")
+        self.server.runtime.record_intent(invocation, task, "read")
+        self.server.runtime.mark_dispatched(invocation)
+        self.server._invocation_intents[invocation] = {
+            "taskId": task, "toolName": name, "startedAt": 0.0}
+
+    def test_a_successful_result_settles_the_durable_row(self):
+        self._intent()
+        received = self.server._tool_result(
+            {"invocationId": "inv1", "ok": True, "state": "succeeded",
+             "changeRefs": ["c1"]})
+        self.assertTrue(received["received"])
+        stored = self.server.runtime.invocation("inv1")
+        self.assertEqual("settled", stored["stage"])
+        self.assertEqual("succeeded", stored["result_state"])
+        self.assertEqual(["c1"], stored["change_refs"])
+        self.assertEqual([], self.server.runtime.unresolved_for_session("s1"))
+
+    def test_a_cancelled_result_keeps_its_own_state(self):
+        self._intent()
+        self.server._tool_result({"invocationId": "inv1", "ok": False, "state": "cancelled"})
+        self.assertEqual("cancelled", self.server.runtime.invocation("inv1")["result_state"])
+        self.assertEqual([], self.server.runtime.unresolved_for_session("s1"))
+
+    def test_an_unknown_result_stays_unresolved(self):
+        self._intent()
+        self.server._tool_result({"invocationId": "inv1", "ok": False, "state": "unknown"})
+        self.assertEqual("unknown", self.server.runtime.invocation("inv1")["result_state"])
+        self.assertEqual(1, len(self.server.runtime.unresolved_for_session("s1")))
+
+    def test_a_duplicate_result_settles_nothing(self):
+        self._intent()
+        self.server.executions = FakeExecutions(received=False)
+        received = self.server._tool_result({"invocationId": "inv1", "ok": True})
+        self.assertFalse(received["received"])
+        self.assertEqual("dispatched", self.server.runtime.invocation("inv1")["stage"])
+
+    def test_a_failed_settlement_keeps_the_row_unresolved(self):
+        self._intent()
+        durable = self.server.runtime
+
+        class BrokenStore(object):
+            def settle_invocation(self, *args, **kwargs):
+                raise RuntimeStoreError("disk full")
+
+        self.server.runtime = BrokenStore()
+        received = self.server._tool_result({"invocationId": "inv1", "ok": True})
+        # The caller still gets its result, but nothing claims it was recorded.
+        self.assertTrue(received["received"])
+        self.assertEqual(1, len(durable.unresolved_for_session("s1")))
 
 
 class TestConfigDigest(ServerCase):

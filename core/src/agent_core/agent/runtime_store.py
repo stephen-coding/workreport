@@ -535,8 +535,11 @@ class RuntimeStore:
     def verifications_for(self, task_id: str) -> List[Dict[str, Any]]:
         try:
             with self._connect() as connection:
+                # ``row_id`` is exposed because records written inside one clock
+                # tick share ``ended_at``; only insertion order tells them apart.
                 rows = connection.execute(
-                    "SELECT * FROM verification_records WHERE task_id=? ORDER BY ended_at DESC",
+                    "SELECT rowid AS row_id, * FROM verification_records WHERE task_id=? "
+                    "ORDER BY ended_at DESC, rowid DESC",
                     (task_id,)).fetchall()
         except sqlite3.Error as exc:
             raise RuntimeStoreError("无法读取验证结果：%s" % exc)

@@ -2,6 +2,9 @@
 
 import asyncio
 import unittest
+from unittest import mock
+
+import httpx
 
 from agent_core.agent.budget import (
     BudgetedProvider,
@@ -14,7 +17,25 @@ from agent_core.agent.budget import (
     SETTLED,
     WARN_RATIO,
 )
-from agent_core.protocol import ErrorCode, Message, Role
+from agent_core.llm import transport as transport_module
+from agent_core.llm.providers.openai_compat import OpenAICompatProvider
+from agent_core.protocol import ChatConfig, ErrorCode, Message, Role, RpcError, ToolDef
+
+URL = "http://host:8000/v1/chat/completions"
+FALLBACK_URL = "http://tool-fallback.probe/v1/chat/completions"
+
+# What an OpenAI-compatible endpoint actually sends: ``prompt_tokens`` /
+# ``completion_tokens`` / ``total_tokens``, not our ``in``/``out`` keys.
+USAGE_BODY = (
+    'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+    'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,'
+    '"total_tokens":120}}\n\n'
+    'data: [DONE]\n\n'
+)
+PLAIN_BODY = (
+    'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+    'data: [DONE]\n\n'
+)
 
 
 class Config(object):
@@ -176,6 +197,136 @@ class TestBudgetedProvider(unittest.TestCase):
 
         wrapped = BudgetedProvider(Named(), RootBudget("t1", 1000), "t1")
         self.assertEqual(wrapped.name, "vllm")
+
+
+class TestPerDispatchReservation(unittest.TestCase):
+    """R07: every request that leaves the process takes its own reservation.
+
+    A single reservation taken before ``chat_stream`` hid retries: one 503 plus a
+    successful retry used one hold, and a run that sent three requests looked
+    like one.  These tests pin the per-attempt accounting and its three outcomes
+    (settled, released, still uncertain).
+    """
+
+    def _config(self, url=URL):
+        return ChatConfig(provider="openai_compat", model="glm-5.1",
+                          base_url=url, max_tokens=64)
+
+    def _run(self, provider, budget, tools=None, url=URL):
+        async def noop(_token):
+            return None
+
+        async def scenario():
+            return await BudgetedProvider(provider, budget, "t1").chat_stream(
+                _messages(), tools=tools, config=self._config(url),
+                on_token=noop, on_tool_call=noop)
+
+        with mock.patch.object(transport_module, "BACKOFF_SEC", (0, 0)):
+            return asyncio.run(scenario())
+
+    def _states(self, budget):
+        return [item.state for item in budget._reservations.values()]
+
+    def test_a_retry_takes_its_own_hold_and_the_refused_one_is_freed(self):
+        attempts = []
+
+        def handler(request):
+            attempts.append(1)
+            if len(attempts) == 1:
+                return httpx.Response(503, content=b'{"error":"overloaded"}')
+            return httpx.Response(200, content=USAGE_BODY.encode("utf-8"))
+
+        budget = RootBudget("t1", 100000)
+        result = self._run(OpenAICompatProvider(transport=httpx.MockTransport(handler)),
+                           budget)
+
+        self.assertEqual(result.content, "ok")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(self._states(budget).count(RELEASED), 1)
+        self.assertEqual(self._states(budget).count(SETTLED), 1)
+        # Only the delivered attempt is charged; the refused one cost nothing.
+        self.assertEqual(budget.used_tokens(), 120)
+        self.assertFalse(budget.payload()["estimated"])
+
+    def test_exhausted_retries_leave_no_charge_behind(self):
+        def handler(request):
+            return httpx.Response(503, content=b'{"error":"overloaded"}')
+
+        budget = RootBudget("t1", 100000)
+        with self.assertRaises(RpcError):
+            self._run(OpenAICompatProvider(transport=httpx.MockTransport(handler)), budget)
+
+        self.assertEqual(self._states(budget).count(RELEASED), 3)
+        self.assertEqual(budget.used_tokens(), 0)
+
+    def test_a_delivered_attempt_without_usage_keeps_its_hold(self):
+        def handler(request):
+            return httpx.Response(200, content=PLAIN_BODY.encode("utf-8"))
+
+        budget = RootBudget("t1", 100000)
+        self._run(OpenAICompatProvider(transport=httpx.MockTransport(handler)), budget)
+
+        self.assertEqual(self._states(budget), [RESERVED])
+        self.assertTrue(budget.payload()["estimated"])
+
+    def test_openai_usage_keys_are_normalized_before_settling(self):
+        def handler(request):
+            return httpx.Response(200, content=USAGE_BODY.encode("utf-8"))
+
+        budget = RootBudget("t1", 100000)
+        result = self._run(OpenAICompatProvider(transport=httpx.MockTransport(handler)),
+                           budget)
+
+        # Both Shells and the budget read in/out/total, never prompt_tokens.
+        self.assertEqual(result.usage, {"in": 100, "out": 20, "total": 120})
+        self.assertEqual(budget.used_tokens(), 120)
+
+    def test_the_budget_gate_runs_before_anything_is_sent(self):
+        attempts = []
+
+        def handler(request):
+            attempts.append(1)
+            return httpx.Response(200, content=USAGE_BODY.encode("utf-8"))
+
+        budget = RootBudget("t1", 1)
+        with self.assertRaises(BudgetExhausted):
+            self._run(OpenAICompatProvider(transport=httpx.MockTransport(handler)), budget)
+
+        self.assertEqual(attempts, [])
+        self.assertEqual(budget.used_tokens(), 0)
+
+    def test_the_tool_fallback_is_billed_as_its_own_request(self):
+        requests = []
+
+        def handler(request):
+            requests.append(1)
+            if len(requests) == 1:
+                return httpx.Response(400, content=b'{"error":"model does not support tools"}')
+            return httpx.Response(200, content=USAGE_BODY.encode("utf-8"))
+
+        tool = ToolDef(name="read_file", description="read", parameters={"type": "object"})
+        budget = RootBudget("t1", 100000)
+        result = self._run(OpenAICompatProvider(transport=httpx.MockTransport(handler)),
+                           budget, tools=[tool], url=FALLBACK_URL)
+
+        self.assertEqual(result.content, "ok")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(self._states(budget).count(RELEASED), 1)
+        self.assertEqual(self._states(budget).count(SETTLED), 1)
+        self.assertEqual(budget.used_tokens(), 120)
+
+
+class TestDefinitelyUnsent(unittest.TestCase):
+
+    def test_only_failures_that_never_reached_the_endpoint_are_free(self):
+        for exc in (transport_module.RetryableStatus(429), httpx.ConnectError(""),
+                    httpx.ConnectTimeout(""), httpx.PoolTimeout("")):
+            self.assertTrue(transport_module.definitely_unsent(exc), repr(exc))
+
+    def test_a_delivered_request_is_never_treated_as_free(self):
+        # A read timeout may still have run the model, so its hold stays.
+        for exc in (httpx.ReadTimeout(""), httpx.ReadError(""), RuntimeError("x")):
+            self.assertFalse(transport_module.definitely_unsent(exc), repr(exc))
 
 
 if __name__ == "__main__":
