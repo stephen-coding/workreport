@@ -4,6 +4,7 @@
 import * as vscode from "vscode";
 import type { ReviewSummary } from "./changes/summary";
 import { htmlLang, strings, t } from "./strings";
+import type { DeliveryCard } from "./ui/deliveryFacts";
 
 type MessageHandler = (text: string) => void;
 type StopHandler = () => void;
@@ -333,6 +334,7 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     // A different conversation must not inherit the previous strip on replay.
     // 换会话后重放不能带出上一个会话的变更行。
     this.lastSummary = null;
+    this.lastDelivery = null;
     this.lastCanAct = false;
     this.lastLock = "";
     this.changeBusy = false;
@@ -403,6 +405,9 @@ export class ChatPanel implements vscode.WebviewViewProvider {
   private static readonly OPEN_STATUSES = new Set(["pending", "conflict", "prepared", "recovery_conflict"]);
 
   private lastSummary: ReviewSummary | null = null;
+  // The delivery card of the finished turn; a rebuilt webview repaints it from here.
+  // 已结束那一轮的交付卡；视图重建时从这里重画。
+  private lastDelivery: { card: DeliveryCard; evidence: string } | null = null;
   private lastCanAct = true;
   // Why the ledger buttons are disabled, already localized; empty means actionable.
   // 账本按钮为什么不可用（已本地化）；空串表示可用。
@@ -447,6 +452,21 @@ export class ChatPanel implements vscode.WebviewViewProvider {
       }));
   }
 
+  // One delivery card per turn: the first call mounts it, later ones repaint the same one.
+  // 一轮一张交付卡：首次挂载，之后原地重绘。
+  showDelivery(card: DeliveryCard, evidence: string): void {
+    this.postDelivery(card, evidence, true);
+  }
+
+  updateDelivery(card: DeliveryCard, evidence: string): void {
+    this.postDelivery(card, evidence, false);
+  }
+
+  private postDelivery(card: DeliveryCard, evidence: string, fresh: boolean): void {
+    this.lastDelivery = { card, evidence };
+    this.post({ type: "delivery", rows: card, evidence, fresh });
+  }
+
   // Only the ledger buttons are disabled while busy; Diff stays clickable.
   // 忙碌时只禁用账本动作，Diff 仍可点。
   setChangeBusy(busy: boolean): void {
@@ -481,6 +501,10 @@ export class ChatPanel implements vscode.WebviewViewProvider {
       revision: this.lastSummary?.revision ?? 0, canAct: this.lastCanAct, lock: this.lastLock });
     this.post({ type: "changesBusy", value: this.changeBusy });
     this.post({ type: "editMode", afterApply: this.editModeAfterApply });
+    if (this.lastDelivery) {
+      this.post({ type: "delivery", rows: this.lastDelivery.card,
+        evidence: this.lastDelivery.evidence, fresh: true });
+    }
   }
 
   private render(): string {
@@ -566,6 +590,14 @@ export class ChatPanel implements vscode.WebviewViewProvider {
           overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .step.running { color: var(--vscode-foreground); }
   .step.failed { color: var(--vscode-errorForeground); }
+  .delivery { border: 1px solid var(--vscode-panel-border, #444); border-radius: 6px;
+              padding: 6px 8px; margin: 8px 0; }
+  .delivery .dtitle { font-weight: bold; margin-bottom: 4px; }
+  .delivery .drow { display: flex; gap: 6px; font-size: 12px; line-height: 1.5; }
+  .delivery .dlabel { flex: 0 0 auto; min-width: 64px; color: var(--vscode-descriptionForeground); }
+  .delivery .dvalue { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-word; }
+  .delivery .devidence { margin-top: 4px; color: var(--vscode-descriptionForeground);
+                         font-size: 11px; word-break: break-word; }
   #changes { border-top: 1px solid var(--vscode-panel-border, #444); margin-top: 6px;
              padding-top: 4px; }
   .chead { display: flex; align-items: center; gap: 6px; font-size: 12px;
@@ -909,6 +941,60 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     }
     line.appendChild(acts);
     return line;
+  }
+
+  // ------------------------------------------------ delivery card
+
+  // One card per turn: "fresh" mounts a new one, otherwise the current card is repainted in
+  // place so a late ledger read never stacks a second card under the first.
+  // 一轮一张卡：fresh 挂新卡，否则原地重绘当前卡，晚到的账本不会叠出第二张。
+  let deliveryBox = null;
+  const DELIVERY_ROWS = ["execution", "verification", "review", "unresolved"];
+
+  function renderDelivery(message) {
+    const rows = message.rows || {};
+    if (message.fresh === true || !deliveryBox || !deliveryBox.isConnected) {
+      deliveryBox = document.createElement("div");
+      deliveryBox.className = "delivery";
+      deliveryBox.setAttribute("role", "group");
+      log.appendChild(deliveryBox);
+      followTail();
+    } else if (followLatest) {
+      scrollToTail();
+    }
+    deliveryBox.textContent = "";
+    const title = document.createElement("div");
+    title.className = "dtitle";
+    title.textContent = L("delivery.title");
+    title.title = L("delivery.tip");
+    deliveryBox.appendChild(title);
+    for (const name of DELIVERY_ROWS) {
+      const row = rows[name];
+      if (!row || !Array.isArray(row.segments)) continue;
+      const line = document.createElement("div");
+      line.className = "drow";
+      const label = document.createElement("span");
+      label.className = "dlabel";
+      label.textContent = L(String(row.labelKey || name));
+      line.appendChild(label);
+      const value = document.createElement("span");
+      value.className = "dvalue";
+      // Segments arrive as keys plus counts; the webview owns the wording.
+      // 片段是键与计数，措辞由页面负责。
+      value.textContent = row.segments
+        .map(segment => L(String(segment.key || ""), ...(segment.args || [])))
+        .join(L("delivery.separator"));
+      line.appendChild(value);
+      deliveryBox.appendChild(line);
+    }
+    const evidence = String(message.evidence || "");
+    if (evidence) {
+      const line = document.createElement("div");
+      line.className = "devidence";
+      line.textContent = L("delivery.evidence") + ": " + evidence;
+      line.title = evidence;
+      deliveryBox.appendChild(line);
+    }
   }
 
   function applyEditMode(afterApply) {
@@ -1352,6 +1438,7 @@ export class ChatPanel implements vscode.WebviewViewProvider {
         confirmCards.clear();
         stepRows.clear();
         current = null;
+        deliveryBox = null;
         for (const entry of (message.entries || [])) {
           if (entry.role === "user") { block("user", L("role.user") + entry.text); current = null; }
           else if (entry.role === "assistant") { current = block("assistant", L("role.assistant") + entry.text); }
@@ -1378,6 +1465,7 @@ export class ChatPanel implements vscode.WebviewViewProvider {
         askCards.clear();
         reasoningBody = null;
         current = null;
+        deliveryBox = null;
         todoItems = [];
         todosCollapsed = false;
         changeRows = [];
@@ -1425,6 +1513,9 @@ export class ChatPanel implements vscode.WebviewViewProvider {
         changeCanAct = message.canAct !== false;
         changeLock = String(message.lock || "");
         renderChanges();
+        break;
+      case "delivery":
+        renderDelivery(message);
         break;
       case "changesBusy":
         changeBusy = !!message.value;

@@ -20,22 +20,29 @@ const { ToolRunner } = require("../out/tools");
 Module._load = load;
 
 function harness(sendState = "running") {
-  const steps = [], asks = [], withdrawals = [], reasoning = [], frames = [];
+  const steps = [], asks = [], withdrawals = [], reasoning = [], frames = [], statuses = [], deliveries = [];
   const session = Object.create(CoreSession.prototype);
   Object.assign(session, {
     connection: { isAlive: () => true, request: async (method, params) => { frames.push({ method, params }); return { ok: true }; } },
     sessionId: "s", sendState, currentTaskId: "task", disposed: false, earlyEvents: [],
     pendingConfirms: new Map(), pendingAsks: new Set(), stepSeq: 0, toolTraces: new Map(),
+    // A finished turn refreshes the ledger; the step tests do not need that request.
+    // 结束一轮会刷新账本；步骤测试不需要真的发请求。
+    refreshChanges: async () => undefined,
     panel: {
       setStep: (key, text, state) => steps.push({ key, text, state }),
       appendReasoning: text => reasoning.push(text),
       showAsk: (askId, questions) => asks.push({ askId, questions }),
       withdrawAsk: askId => withdrawals.push(askId),
-      setStatus: () => {},
+      setStatus: text => statuses.push(text),
       appendSystem: () => {},
+      finishMessage: () => {},
+      setBusy: () => {},
+      showDelivery: (card, evidence) => deliveries.push({ kind: "show", card, evidence }),
+      updateDelivery: (card, evidence) => deliveries.push({ kind: "update", card, evidence }),
     },
   });
-  return { session, steps, asks, withdrawals, reasoning, frames };
+  return { session, steps, asks, withdrawals, reasoning, frames, statuses, deliveries };
 }
 
 function notify(session, method, params) {
@@ -99,6 +106,39 @@ test("任务收尾把仍未结束的调用标为结果未知，而不是已取�
   assert.equal(last.state, "unknown");
   assert.equal(last.text, "write_file · b.txt · 结果未知");
   assert.equal(h.session.toolTraces.size, 0);
+});
+
+test("缺字段的收尾写明未提供，不会显示就绪；有未决调用时写明未知", () => {
+  const dirty = harness();
+  notify(dirty.session, "chat/toolStart", { invocationId: "inv5", toolName: "write_file", args: { path: "c.txt" } });
+  notify(dirty.session, "chat/finish", {});
+  assert.equal(dirty.statuses.at(-1), "本轮已结束，1 项调用结果未知，未自动重试");
+  assert.equal(dirty.session.sendState, "idle");
+
+  const clean = harness();
+  notify(clean.session, "chat/finish", {});
+  assert.equal(clean.statuses.at(-1), "本轮已结束，执行结果未提供");
+});
+
+test("结束事件挂三维交付卡，账本晚到只改写同一张", () => {
+  const h = harness();
+  const keys = row => row.segments.map(segment => segment.key);
+  notify(h.session, "chat/finish", {
+    outcome: "completed", verification: "unverified", handoff: {}, unresolved: [],
+  });
+  assert.equal(h.deliveries.length, 1);
+  assert.equal(h.deliveries[0].kind, "show");
+  assert.deepEqual(keys(h.deliveries[0].card.execution), ["delivery.exec.completed"]);
+  assert.deepEqual(keys(h.deliveries[0].card.verification), ["delivery.verify.none"]);
+  // The ledger has not landed yet: "not read" is not "no changes".
+  // 账本还没到：尚未读取不等于没有变更。
+  assert.deepEqual(keys(h.deliveries[0].card.review), ["delivery.review.unknown"]);
+
+  h.session.summary = { revision: 1, changeSets: [], changes: [{ status: "kept" }] };
+  h.session.refreshDelivery();
+  assert.equal(h.deliveries.length, 2);
+  assert.equal(h.deliveries[1].kind, "update");
+  assert.deepEqual(keys(h.deliveries[1].card.review), ["delivery.review.kept"]);
 });
 
 test("写后审阅只在 Core 声明账本能力时跳过写入预览，删除始终确认", () => {

@@ -7,6 +7,7 @@ import com.workreport.agent.ui.design.UiAnim;
 import com.workreport.agent.ui.design.UiIcons;
 import com.workreport.agent.ui.design.UiMetrics;
 import com.workreport.agent.ui.design.UiTheme;
+import com.workreport.agent.ui.state.DeliveryCard;
 import com.workreport.agent.ui.state.ScrollFollow;
 
 import javax.swing.*;
@@ -85,6 +86,9 @@ public final class ChatView extends JPanel implements TranscriptView {
 
     private AgentMessageView current;
     private StepGroupView steps;
+    // The one delivery card of the current turn; a later ledger update rewrites it in place.
+    // 本轮唯一的一张交付卡；后续账本更新在原卡上改写。
+    private DeliveryView delivery;
     private boolean dirty;
 
     // Thinking process of the current model round; folded away as soon as the answer starts.
@@ -359,6 +363,31 @@ public final class ChatView extends JPanel implements TranscriptView {
     }
 
     @Override
+    public void showDelivery(DeliveryCard.Card card, String evidence) {
+        runOnEdt(() -> {
+            finishAssistantInternal();
+            breakSteps();
+            delivery = new DeliveryView(card, evidence);
+            appendRow(delivery);
+            followTail();
+        });
+    }
+
+    @Override
+    public void updateDelivery(DeliveryCard.Card card, String evidence) {
+        runOnEdt(() -> {
+            if (delivery == null) {
+                showDelivery(card, evidence);
+                return;
+            }
+            delivery.setCard(card, evidence);
+            content.revalidate();
+            content.repaint();
+            updatePill();
+        });
+    }
+
+    @Override
     public void addErrorMessage(String text) {
         runOnEdt(() -> {
             finishAssistantInternal();
@@ -408,6 +437,7 @@ public final class ChatView extends JPanel implements TranscriptView {
             rows.clear();
             hiddenFrom = 0;
             moreView = null;
+            delivery = null;
             content.removeAll();
             mountEmptyState();
             content.revalidate();

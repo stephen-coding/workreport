@@ -34,6 +34,7 @@ import com.workreport.agent.ui.chat.BlockListLayout;
 import com.workreport.agent.ui.chat.ToolCallCard;
 import com.workreport.agent.ui.design.UiMetrics;
 import com.workreport.agent.ui.design.UiTheme;
+import com.workreport.agent.ui.state.DeliveryCard;
 import com.workreport.agent.ui.state.ExecutionState;
 import com.workreport.agent.ui.state.LedgerGuard;
 import com.workreport.agent.ui.state.TurnEnd;
@@ -123,6 +124,10 @@ public final class ChatSessionPanel extends JPanel {
     // 本会话最新的账本摘要：提交审阅动作时需要它的集合版本号。
     private ChangeSummary.Summary review;
     private boolean reviewActionPending;
+    // The finish event of the current turn and whether its delivery card is already mounted.
+    // 本轮结束事件，以及它的交付卡是否已经挂到对话区；账本晚到时只更新这一张卡。
+    private JsonObject lastFinish;
+    private boolean deliveryShown;
     private boolean composerSized;
     private String autoTitle;
     // The draft handed to ``chat/start``; it is put back into the composer only if that request
@@ -325,6 +330,10 @@ public final class ChatSessionPanel extends JPanel {
             return;
         }
         transcript.clear();
+        // The replayed history has no delivery card of its own; a new turn builds a new one.
+        // 回放的历史没有自己的交付卡；新的一轮再建一张。
+        lastFinish = null;
+        deliveryShown = false;
         for (HistoryMessage message : messages) {
             if (message.user) {
                 transcript.addUserMessage(message.text);
@@ -592,6 +601,10 @@ public final class ChatSessionPanel extends JPanel {
         }
         synchronized (taskLock) { sendState = ExecutionState.STARTING; }
         syncLedgerLock();
+        // A new turn owns a new delivery card; the previous one stays as history.
+        // 新的一轮拥有新的交付卡；上一张留在历史里。
+        lastFinish = null;
+        deliveryShown = false;
         String projectRoot = project.getBasePath();
         List<String> names = new ArrayList<>();
         for (Path path : attachments) {
@@ -884,7 +897,7 @@ public final class ChatSessionPanel extends JPanel {
                 transcript.finishAssistant();
                 appendUsage(params);
                 finishTask();
-                applyTurnEnd(false);
+                renderDelivery(params);
                 break;
             case "chat/error": {
                 JsonObject error = params.has("error") && params.get("error").isJsonObject()
@@ -1379,6 +1392,98 @@ public final class ChatSessionPanel extends JPanel {
         }
     }
 
+    // The delivery card is this turn's visible verdict: three dimensions plus unresolved, each
+    // read from its own record. A finish without those fields may only say the turn ended.
+    // 交付卡是本轮的可见结论：三维加未决，各由自己的记录决定；缺字段的结束事件只能说明「已结束」。
+    private void renderDelivery(JsonObject finish) {
+        if (!DeliveryCard.present(finish)) {
+            lastFinish = null;
+            transcript.addNotice(AgentBundle.message("ui.delivery.exec.missing"));
+            // Unaccounted calls stay the more actionable fact when both are true.
+            // 两者同时成立时，未收尾的调用是更需要处置的事实。
+            if (unsettledCalls > 0) {
+                setStatus(AgentBundle.message("status.turnEndedUnknown", unsettledCalls));
+                transcript.addNotice(AgentBundle.message("ui.turnUnsettled", unsettledCalls));
+            } else {
+                setStatus(AgentBundle.message("ui.delivery.exec.missing"));
+            }
+            return;
+        }
+        lastFinish = finish;
+        refreshDelivery();
+        applyTurnEnd(false);
+    }
+
+    // Mount the card once, then rewrite it in place whenever the ledger moves on.
+    // 首次挂卡；之后账本变化只改写这一张。
+    private void refreshDelivery() {
+        if (lastFinish == null) {
+            return;
+        }
+        DeliveryCard.Card card = DeliveryCard.of(lastFinish, reviewedStatuses());
+        String evidence = deliveryEvidence(lastFinish);
+        if (deliveryShown) {
+            transcript.updateDelivery(card, evidence);
+        } else {
+            deliveryShown = true;
+            transcript.showDelivery(card, evidence);
+        }
+    }
+
+    // Ledger statuses of this session, or null when the summary never arrived: "not read yet"
+    // is a different statement from "no changes".
+    // 本会话账本里每个文件的状态；摘要还没到时返回 null——「尚未读取」和「没有变更」不是一回事。
+    private List<String> reviewedStatuses() {
+        ChangeSummary.Summary summary = review;
+        if (summary == null) {
+            return null;
+        }
+        List<String> statuses = new ArrayList<>();
+        for (ChangeSummary.FileRow file : summary.changes()) {
+            statuses.add(file.status());
+        }
+        return statuses;
+    }
+
+    // Failed checks and unresolved calls are the evidence behind the card; naming them here keeps
+    // the next step from requiring a log hunt.
+    // 失败的检查与未决调用是卡片的证据；直接点名，下一步不需要翻日志。
+    private static String deliveryEvidence(JsonObject finish) {
+        List<String> parts = new ArrayList<>();
+        if (finish.has("handoff") && finish.get("handoff").isJsonObject()) {
+            JsonObject handoff = finish.getAsJsonObject("handoff");
+            if (handoff.has("checks") && handoff.get("checks").isJsonArray()) {
+                for (JsonElement element : handoff.getAsJsonArray("checks")) {
+                    if (!element.isJsonObject()) {
+                        continue;
+                    }
+                    JsonObject check = element.getAsJsonObject();
+                    if (!"failed".equals(textOf(check, "status"))) {
+                        continue;
+                    }
+                    String label = textOf(check, "label");
+                    if (label.isEmpty()) {
+                        label = textOf(check, "profileId");
+                    }
+                    if (label.isEmpty()) {
+                        label = textOf(check, "verificationId");
+                    }
+                    String exit = check.has("exitCode") && !check.get("exitCode").isJsonNull()
+                            ? check.get("exitCode").getAsString() : "";
+                    parts.add(exit.isEmpty() ? label : label + " (" + exit + ")");
+                }
+            }
+        }
+        if (finish.has("unresolved") && finish.get("unresolved").isJsonArray()) {
+            for (JsonElement element : finish.getAsJsonArray("unresolved")) {
+                if (!element.isJsonNull()) {
+                    parts.add(element.getAsString());
+                }
+            }
+        }
+        return String.join(" · ", parts);
+    }
+
     // ------------------------------------------------------------------ change review
 
     // The container pushes the summary after every write sync and on core/hello, so the strip
@@ -1395,6 +1500,9 @@ public final class ChatSessionPanel extends JPanel {
             }
             review = summary;
             changesPanel.setSummary(summary);
+            // Keep/Undo moves the review dimension of the finished turn; the evidence row stays.
+            // 保留/撤销会移动已结束那轮的审阅维度，证据行保持不变。
+            refreshDelivery();
             // Re-rows reset every button, so the lock has to be restated after each refresh.
             // 重建行会把按钮全部重置，每次刷新后都要把锁定原因重新写回去。
             syncLedgerLock();

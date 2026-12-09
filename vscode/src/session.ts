@@ -18,6 +18,7 @@ import { TRUST_CAPABILITY, WorkspaceTrustState, offerTrust } from "./trust";
 import { WorkspaceMonitor } from "./workspaceMonitor";
 import { showDiff } from "./diff";
 import { t } from "./strings";
+import { deliveryCard, deliveryEvidence, deliveryPresent } from "./ui/deliveryFacts";
 
 // Execution results may carry facts the Core can record as evidence.
 // 执行结果可以带上 Core 能记为证据的事实。
@@ -52,6 +53,11 @@ export class CoreSession {
   // Last summary shown in the strip; review actions reuse its revision and change set.
   // 变更区当前展示的摘要；审阅动作用它的 revision 与变更集合。
   private summary?: ReviewSummary;
+  // The finish payload of the current turn; the delivery card is rebuilt from it whenever the
+  // ledger lands, so the review dimension follows Keep/Undo without a second finish event.
+  // 当前轮的结束事实；账本晚到时用它重建交付卡，审阅维度随 Keep/Undo 就地更新。
+  private lastFinish?: Record<string, unknown>;
+  private deliveryShown = false;
   private reviewPending = false;
   private toolsCapable = false;
   private stepSeq = 0;
@@ -212,6 +218,8 @@ export class CoreSession {
     }
     const epoch = ++this.sendEpoch;
     this.sendState = "starting";
+    this.lastFinish = undefined;
+    this.deliveryShown = false;
     this.earlyEvents = [];
     this.panel.setBusy(true);
     this.pushLedgerGate();
@@ -308,6 +316,7 @@ export class CoreSession {
       if (id === this.sessionId && this.connection === connection && connection.isAlive() && !this.disposed) {
         this.summary = summary;
         this.panel.setChanges(summary, this.canReview(), this.ledgerLock());
+        this.refreshDelivery();
       }
     } catch (error) {
       if (this.connection === connection && connection.isAlive() && !this.disposed) {
@@ -357,6 +366,7 @@ export class CoreSession {
       if (this.disposed) { return; }
       this.summary = summary;
       this.panel.setChanges(summary, this.canReview(), this.ledgerLock());
+      this.refreshDelivery();
     } catch (error) {
       if (!this.disposed) {
         this.panel.appendSystem(t("sys.reviewFailedRetry", describe(error)));
@@ -370,6 +380,51 @@ export class CoreSession {
     this.panel.setEditMode(editReviewMode() === AFTER_APPLY);
     this.panel.setBusy(this.sendState !== "idle");
     await this.refreshChanges();
+  }
+
+  // ------------------------------------------------------------ delivery card
+
+  // A finished turn is described by three independent facts. The card is mounted once and then
+  // repainted in place: the ledger often lands a moment later, and a second card would read as a
+  // second turn.
+  // 一轮结束由三个独立事实描述。卡片只挂一次，之后就地重绘：账本常晚到一步，叠张新卡会被读成两轮。
+  private showDelivery(finish: Record<string, unknown>, unsettled: number): void {
+    if (!deliveryPresent(finish)) {
+      // No outcome and no handoff means the turn cannot claim anything, least of all success.
+      // 既无终态也无交接卡：这一轮不能声称任何结论，更不是成功。
+      this.lastFinish = undefined;
+      this.panel.appendSystem("\n  " + t("delivery.exec.missing"));
+      // Unaccounted calls stay the more actionable fact when both are true.
+      // 两者同时成立时，未收尾的调用是更需要处置的事实。
+      if (unsettled > 0) {
+        this.panel.setStatus(t("status.turnEndedUnknown", unsettled));
+        this.panel.appendSystem("\n  " + t("msg.unsettledCalls", unsettled));
+      } else {
+        this.panel.setStatus(t("delivery.exec.missing"));
+      }
+      return;
+    }
+    this.lastFinish = finish;
+    this.refreshDelivery();
+    this.panel.setStatus(unsettled > 0
+      ? t("status.turnEndedUnknown", unsettled)
+      : t("status.ready"));
+    if (unsettled > 0) {
+      this.panel.appendSystem("\n  " + t("msg.unsettledCalls", unsettled));
+    }
+  }
+
+  private refreshDelivery(): void {
+    if (!this.lastFinish) { return; }
+    const statuses = this.summary ? this.summary.changes.map(change => change.status) : null;
+    const card = deliveryCard(this.lastFinish, statuses);
+    const evidence = deliveryEvidence(this.lastFinish);
+    if (this.deliveryShown) {
+      this.panel.updateDelivery(card, evidence);
+    } else {
+      this.deliveryShown = true;
+      this.panel.showDelivery(card, evidence);
+    }
   }
 
   // Newest open change set: a batch action targets it, a single file targets its own.
@@ -561,6 +616,8 @@ export class CoreSession {
       // The old strip belongs to the previous conversation until the refresh lands.
       // 刷新完成前，旧变更条属于上一个会话，先清掉。
       this.summary = undefined;
+      this.lastFinish = undefined;
+      this.deliveryShown = false;
       this.panel.reset();
       for (const item of asArray(result.messages)) {
         const text = String(item.content ?? "");
@@ -588,6 +645,8 @@ export class CoreSession {
     // 带时间戳的新 id，避免新建会话覆盖已有历史。
     this.sessionId = `${this.projectId}#${Date.now().toString(36)}`;
     this.summary = undefined;
+    this.lastFinish = undefined;
+    this.deliveryShown = false;
     this.panel.reset();
     this.panel.setStatus(t("status.newSession"));
   }
@@ -1018,12 +1077,9 @@ export class CoreSession {
         this.panel.finishMessage();
         this.appendUsage(params.usageTotal);
         this.panel.setBusy(false);
-        if (unsettled > 0) {
-          this.panel.setStatus(t("status.turnEndedUnknown", unsettled));
-          this.panel.appendSystem("\n  " + t("msg.unsettledCalls", unsettled));
-        } else {
-          this.panel.setStatus(t("status.ready"));
-        }
+        // The three dimensions are read and shown here; status follows the same facts.
+        // 三个维度在这里读出并展示；状态行也只跟随这些事实。
+        this.showDelivery(params, unsettled);
         // A finished turn is when the ledger becomes actionable again.
         // 本轮结束后账本重新可操作。
         void this.refreshChanges();

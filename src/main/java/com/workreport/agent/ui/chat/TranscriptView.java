@@ -1,5 +1,7 @@
 package com.workreport.agent.ui.chat;
 
+import com.workreport.agent.ui.state.DeliveryCard;
+
 import java.util.List;
 
 // The surface a chat panel talks to: append messages, stream tokens, clear, dispose.
@@ -52,6 +54,27 @@ public interface TranscriptView {
     }
 
     void addNotice(String text);
+
+    // The delivery card for a finished turn: execution, verification, review and unresolved,
+    // each stated from its own source. Renderers without a card host fall back to four lines,
+    // so the dimensions never disappear just because the renderer is the classic one.
+    // 一轮结束后的交付卡：执行、验证、审阅、未决各自陈述。没有卡片容器的渲染器退化为四行文字，
+    // 维度不会因为换了渲染器就消失。
+    default void showDelivery(DeliveryCard.Card card, String evidence) {
+        for (DeliveryCard.Row row : List.of(card.execution(), card.verification(),
+                card.review(), card.unresolved())) {
+            addNotice(DeliveryView.lineText(row));
+        }
+        if (evidence != null && !evidence.isBlank()) {
+            addNotice(evidence);
+        }
+    }
+
+    // The ledger summary may arrive after the turn ended; updating in place keeps one delivery
+    // card per turn instead of stacking a second one.
+    // 账本摘要可能晚于本轮结束到达；原地更新保证一轮只有一张交付卡。
+    default void updateDelivery(DeliveryCard.Card card, String evidence) {
+    }
 
     void addErrorMessage(String text);
 

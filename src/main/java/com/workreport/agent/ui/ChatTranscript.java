@@ -4,6 +4,7 @@ import com.workreport.agent.ui.chat.ChatRowView;
 import com.workreport.agent.ui.chat.ChatView;
 import com.workreport.agent.ui.chat.ClassicTranscript;
 import com.workreport.agent.ui.chat.TranscriptView;
+import com.workreport.agent.ui.state.DeliveryCard;
 
 import javax.swing.*;
 import java.awt.*;
@@ -89,6 +90,16 @@ public final class ChatTranscript extends JPanel {
 
     public void addNotice(String text) {
         view.addNotice(text);
+    }
+
+    // The delivery card of a finished turn; updating it later keeps one card per turn.
+    // 一轮结束后的交付卡；后续更新保证一轮只有一张。
+    public void showDelivery(DeliveryCard.Card card, String evidence) {
+        view.showDelivery(card, evidence);
+    }
+
+    public void updateDelivery(DeliveryCard.Card card, String evidence) {
+        view.updateDelivery(card, evidence);
     }
 
     public void addErrorMessage(String text) {
