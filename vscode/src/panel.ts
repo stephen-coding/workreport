@@ -378,12 +378,23 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     this.post({ type: "askWithdraw", askId });
   }
 
-  showConfirm(id: string, title: string, detail: string): void {
-    this.post({ type: "confirm", id, title, detail });
+  // ``allowLabel`` states the scope of the approval ("allow this call" vs "allow writes in this
+  // phase"); ``args`` keeps the full payload behind an expandable block.
+  // allowLabel 说明授权范围（允许本次调用 / 允许本阶段写入）；args 把完整参数放进可展开区。
+  showConfirm(id: string, title: string, detail: string,
+              allowLabel?: string, args?: string): void {
+    this.post({ type: "confirm", id, title, detail, allow: allowLabel ?? "", args: args ?? "" });
   }
 
   withdrawConfirm(id: string): void {
     this.post({ type: "confirmWithdraw", id });
+  }
+
+  // The answer reached the Core: flip "submitting" to the settled verdict. A lost response
+  // leaves the card at "submitting", which is what tells the user to verify instead of resend.
+  // 答复已到达 Core：把「提交中」换成最终结论。响应丢失时卡片停在「提交中」，提醒核对而不是重发。
+  ackConfirm(id: string, approved: boolean): void {
+    this.post({ type: "confirmAck", id, approved });
   }
 
   // Roster for the toolbar selector; ``active`` is the team the Core reports as on.
@@ -562,6 +573,10 @@ export class ChatPanel implements vscode.WebviewViewProvider {
   .confirm .cdetail { white-space: pre-wrap; word-break: break-word;
                       font-family: var(--vscode-editor-font-family, monospace); }
   .confirm button { margin-right: 6px; margin-top: 6px; }
+  .confirm .cverdict { margin-top: 6px; font-size: 12px; color: var(--vscode-descriptionForeground); }
+  .confirm .cargs { margin-top: 6px; font-size: 12px; }
+  .confirm .cargs pre { white-space: pre-wrap; word-break: break-word; max-height: 30vh;
+                        overflow: auto; margin: 4px 0 0 0; }
   .reasoning { color: var(--vscode-descriptionForeground); font-size: 12px; margin: 4px 0; }
   .reasoning summary { cursor: pointer; }
   .reasoning .rbody { white-space: pre-wrap; word-break: break-word; padding: 2px 0 2px 10px; }
@@ -1572,8 +1587,25 @@ export class ChatPanel implements vscode.WebviewViewProvider {
         break;
       case "confirmWithdraw": {
         const card = confirmCards.get(message.id);
-        if (card) card.remove();
+        if (!card) break;
+        // A withdrawn card stays behind as a compact record: no decision was made, and the
+        // buttons go inert so a click that arrives late cannot answer a dead request.
+        // 撤回的卡留下一条精简记录：从未作出决定；按钮失效，迟到的点击不能答复已作废的请求。
+        if (card.dataset.decided !== "1") {
+          card.dataset.decided = "1";
+          card.querySelectorAll("button").forEach((button) => { button.disabled = true; });
+          const verdict = document.createElement("div");
+          verdict.className = "cverdict";
+          verdict.textContent = L("confirm.withdrawn");
+          card.appendChild(verdict);
+        }
         confirmCards.delete(message.id);
+        break;
+      }
+      case "confirmAck": {
+        const card = confirmCards.get(message.id);
+        const verdict = card && card.querySelector(".cverdict");
+        if (verdict && message.approved) verdict.textContent = L("confirm.allowed");
         break;
       }
       case "confirm": {
@@ -1596,20 +1628,42 @@ export class ChatPanel implements vscode.WebviewViewProvider {
         detail.className = "cdetail";
         detail.textContent = message.detail || L("confirm.default");
         card.appendChild(detail);
+        // Full arguments stay available behind one expansion; the summary never replaces them.
+        // 完整参数保留在一个可展开区里，摘要不替代全文。
+        if (message.args) {
+          const box = document.createElement("details");
+          box.className = "cargs";
+          const head = document.createElement("summary");
+          head.textContent = L("confirm.args");
+          box.appendChild(head);
+          const pre = document.createElement("pre");
+          pre.textContent = String(message.args);
+          box.appendChild(pre);
+          card.appendChild(box);
+        }
+        // Neither button is focused when the card lands: Enter aimed at the composer must not
+        // approve anything. The allow button states exactly what is being allowed.
+        // 卡片落地时两个按钮都不获得焦点：发给输入框的 Enter 不会变成批准。
+        // 允许按钮写明到底允许了什么。
         const yes = document.createElement("button");
-        yes.textContent = L("confirm.allow");
+        yes.textContent = message.allow || L("confirm.allow");
         const no = document.createElement("button");
         no.textContent = L("confirm.deny");
-        yes.addEventListener("click", () => {
-          vscode.postMessage({ type: "confirm", id: message.id, approved: true });
-          card.remove();
-          confirmCards.delete(message.id);
-        });
-        no.addEventListener("click", () => {
-          vscode.postMessage({ type: "confirm", id: message.id, approved: false });
-          card.remove();
-          confirmCards.delete(message.id);
-        });
+        const decide = (approved) => {
+          // decided cards are inert: a late double click cannot send a second answer.
+          // 已决定的卡不再响应：迟到的双击不会发出第二个答复。
+          if (card.dataset.decided === "1") return;
+          card.dataset.decided = "1";
+          yes.disabled = true;
+          no.disabled = true;
+          const verdict = document.createElement("div");
+          verdict.className = "cverdict";
+          verdict.textContent = approved ? L("confirm.submitting") : L("confirm.denied");
+          card.appendChild(verdict);
+          vscode.postMessage({ type: "confirm", id: message.id, approved });
+        };
+        yes.addEventListener("click", () => decide(true));
+        no.addEventListener("click", () => decide(false));
         card.appendChild(yes);
         card.appendChild(no);
         confirmCards.set(message.id, card);

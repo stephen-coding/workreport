@@ -21,6 +21,7 @@ Module._load = load;
 
 function harness(sendState = "running") {
   const steps = [], asks = [], withdrawals = [], reasoning = [], frames = [], statuses = [], deliveries = [];
+  const confirms = [], confirmWithdrawals = [], acks = [];
   const session = Object.create(CoreSession.prototype);
   Object.assign(session, {
     connection: { isAlive: () => true, request: async (method, params) => { frames.push({ method, params }); return { ok: true }; } },
@@ -40,9 +41,13 @@ function harness(sendState = "running") {
       setBusy: () => {},
       showDelivery: (card, evidence) => deliveries.push({ kind: "show", card, evidence }),
       updateDelivery: (card, evidence) => deliveries.push({ kind: "update", card, evidence }),
+      showConfirm: (id, title, detail, allow, args) => confirms.push({ id, title, detail, allow, args }),
+      withdrawConfirm: id => confirmWithdrawals.push(id),
+      ackConfirm: (id, approved) => acks.push({ id, approved }),
     },
   });
-  return { session, steps, asks, withdrawals, reasoning, frames, statuses, deliveries };
+  return { session, steps, asks, withdrawals, reasoning, frames, statuses, deliveries,
+    confirms, confirmWithdrawals, acks };
 }
 
 function notify(session, method, params) {
@@ -211,4 +216,79 @@ test("结束一轮会收起未回答的提问卡", () => {
   assert.deepEqual(h.withdrawals, ["a4"]);
   assert.equal(h.session.pendingAsks.size, 0);
   assert.equal(h.frames.length, 0);
+});
+
+// The confirmation card must state who asks and what is at stake, and it must never clip the
+// payload it is asking about: the full JSON goes behind one expansion.
+// 确认卡说明谁在请求、允许的后果，且绝不把待批准的内容截断：完整 JSON 放进可展开区。
+test("MCP 确认卡给出完整参数与范围化允许文案", () => {
+  const h = harness();
+  const args = { path: "dir/" + "a".repeat(400), mode: "recursive" };
+  notify(h.session, "agent/confirm", {
+    confirmId: "c1", kind: "mcp", server: "fs", tool: "delete_path", args,
+  });
+  assert.equal(h.confirms.length, 1);
+  const card = h.confirms[0];
+  assert.equal(card.title, "确认 MCP 工具调用");
+  assert.equal(card.allow, "允许本次调用");
+  assert.equal(card.detail,
+    "MCP 服务「fs」请求调用工具「delete_path」。允许后本次调用立即执行，可能改动文件且无法自动撤销；参数可展开看全文。");
+  assert.equal(card.args, JSON.stringify(args, null, 2));
+  assert.equal(h.session.pendingConfirms.has("c1"), true);
+
+  // A duplicate notification for the same id must not stack a second card.
+  // 同一 id 的重复通知不得叠出第二张卡。
+  notify(h.session, "agent/confirm", { confirmId: "c1", kind: "mcp", server: "fs", tool: "delete_path", args });
+  assert.equal(h.confirms.length, 1);
+});
+
+// One pre-review card per phase: the scope line comes first, then plan, files and first diff.
+// 每个阶段一张预审卡：先写范围，再列计划、涉及文件与首个改动。
+test("预审卡先写阶段范围，再列计划/文件/首个改动", () => {
+  const h = harness();
+  notify(h.session, "agent/confirm", {
+    confirmId: "c2", kind: "preapprove",
+    plan: "先改调度，再补测试", files: ["core/a.py", "core/b.py"], firstDiff: "-old\n+new",
+  });
+  const card = h.confirms[0];
+  assert.equal(card.title, "团队预审");
+  assert.equal(card.allow, "允许本阶段写入");
+  assert.equal(card.detail, [
+    "团队准备进入开发阶段。允许后本阶段内写文件与命令自动执行；删除文件与危险命令仍会单独确认，改动无法自动撤销。",
+    "实现计划\n先改调度，再补测试",
+    "涉及文件\n- core/a.py\n- core/b.py",
+    "首个改动\n-old\n+new",
+  ].join("\n\n"));
+  assert.equal(card.args, undefined);
+  assert.equal(h.statuses.at(-1), "等待预审确认：允许后本阶段写入自动执行");
+});
+
+// An empty pre-review still says so instead of rendering a blank card.
+// 空预审也要明说没有计划，不能留一张空白卡。
+test("空预审卡明确写出未提供计划与 diff", () => {
+  const h = harness();
+  notify(h.session, "agent/confirm", { confirmId: "c3", kind: "preapprove", files: [] });
+  assert.equal(h.confirms[0].detail,
+    "团队准备进入开发阶段。允许后本阶段内写文件与命令自动执行；删除文件与危险命令仍会单独确认，改动无法自动撤销。"
+    + "\n\n（未提供计划与 diff）");
+});
+
+// Answering sends the decision once; the card leaves "submitting" only after the Core replies,
+// and a reply that arrives after withdrawal is never sent.
+// 答复只发一次；只有 Core 回执后卡片才离开「提交中」，撤回后的迟到答复不再发送。
+test("答复确认后回传 confirmResult 并回执卡片，撤回后的迟到答复被丢弃", async () => {
+  const h = harness();
+  notify(h.session, "agent/confirm", { confirmId: "c4", kind: "mcp", server: "fs", tool: "read", args: {} });
+  h.session.replyConfirm("c4", true);
+  await new Promise(done => setTimeout(done, 0));
+  assert.deepEqual(h.frames.map(frame => frame.method), ["agent/confirmResult"]);
+  assert.deepEqual(h.frames[0].params, { confirmId: "c4", approved: true });
+  assert.deepEqual(h.acks, [{ id: "c4", approved: true }]);
+
+  // Withdrawn by the Core: the pending id is gone, so a late click cannot answer.
+  // Core 已撤回：待确认 id 已清，迟到的点击不能再答复。
+  h.session.pendingConfirms.delete("c4");
+  h.session.replyConfirm("c4", false);
+  await new Promise(done => setTimeout(done, 0));
+  assert.equal(h.frames.length, 1);
 });

@@ -962,9 +962,9 @@ public final class ChatSessionPanel extends JPanel {
         String tool = params.has("tool") ? params.get("tool").getAsString() : "";
         String args = params.has("args") && params.get("args").isJsonObject()
                 ? params.getAsJsonObject("args").toString() : "{}";
-        if (args.length() > 400) {
-            args = args.substring(0, 400) + "...";
-        }
+        // The card clips the JSON for reading and expands on click; truncating here would
+        // delete the full payload before the user could ever inspect it.
+        // 卡片默认少显示几行、点击展开；在这里截断会让完整参数永远看不到。
         ToolCallCard card = new ToolCallCard(server, tool, args);
         presentConfirm(confirmId, card, AgentBundle.message("ui.confirm.title"));
     }
@@ -1881,7 +1881,7 @@ public final class ChatSessionPanel extends JPanel {
     // are denied and questions skipped before the task is cancelled. Unmounting the components
     // themselves never answers anything.
     // 关闭标签时取消仍在跑的任务并释放界面资源。
-    // 关闭是真正的决定点，由控制器统一结清：确认按拒绝、提问按跳过，然后取消任务；
+    // 关闭是真决定点，由控制器统一结清：确认按拒绝、提问按跳过，然后取消任务；
     // 组件卸载本身不作答。
     public void dispose() {
         LOG.info("dispose session " + sessionId + " task=" + currentTaskId);

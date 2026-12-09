@@ -40,6 +40,15 @@ public final class CommandConfirmCard {
                     setCancelButtonText(AgentBundle.message("confirm.command.skip"));
                 }
 
+                // Focus starts on the command text, not on the Run button: a reflexive Enter must
+                // not launch a command, and the text is what the user needs to read first.
+                // 初始焦点放在命令文本上而不是「执行」按钮：随手一按 Enter 不会直接运行命令，
+                // 而用户本来就要先看清这条命令。
+                @Override
+                public @Nullable JComponent getPreferredFocusedComponent() {
+                    return area;
+                }
+
                 @Override
                 protected @Nullable JComponent createCenterPanel() {
                     area.setEditable(false);

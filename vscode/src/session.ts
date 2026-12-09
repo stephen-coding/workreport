@@ -1128,15 +1128,19 @@ export class CoreSession {
         // writes run automatically; deletes and dangerous commands still stop.
         // 每个实现阶段一张预审卡（D-A）：允许后本阶段写入自动执行，删除与危险命令仍拦。
         if (String(params.kind ?? "") === "preapprove") {
-          this.panel.showConfirm(confirmId, t("confirm.teamPreapprove"), preapproveDetail(params));
+          this.panel.showConfirm(confirmId, t("confirm.teamPreapprove"), preapproveDetail(params),
+            t("confirm.allowPhase"));
           this.panel.setStatus(t("status.preApprove"));
           break;
         }
         const server = String(params.server ?? "MCP");
         const tool = String(params.tool ?? "");
-        const args = JSON.stringify(params.args ?? {});
+        // The card summarises who asks and what it touches; the full JSON sits behind one
+        // expansion, so a truncated one-liner never becomes the only copy the user sees.
+        // 卡片说明谁在请求、影响哪里；完整 JSON 放在可展开区，截断的一行不是用户能看到的全部。
         this.panel.showConfirm(confirmId, t("confirm.mcpTitle"),
-          `MCP 服务 ${server} 请求调用 ${tool}，参数：${args.slice(0, 300)}`);
+          t("confirm.mcp.scope", server, tool), t("confirm.allowCall"),
+          JSON.stringify(params.args ?? {}, null, 2));
         break;
       }
       default:
@@ -1148,7 +1152,11 @@ export class CoreSession {
     const owner = this.pendingConfirms.get(confirmId);
     if (!owner || owner !== this.connection || this.sendState !== "running") { return; }
     this.pendingConfirms.delete(confirmId);
-    void owner.request("agent/confirmResult", { confirmId, approved }).catch(error => {
+    void owner.request("agent/confirmResult", { confirmId, approved }).then(() => {
+      // The Core has the answer: the card may leave "submitting" behind.
+      // Core 已收到答复：卡片可以离开「提交中」。
+      this.panel.ackConfirm(confirmId, approved);
+    }).catch(error => {
       if (owner === this.connection && owner.isAlive()) {
         this.panel.appendSystem(`[错误] 确认结果发送失败：${describe(error)}`);
       }
@@ -1345,26 +1353,29 @@ function toArtifacts(value: unknown): ArtifactEntry[] {
   }));
 }
 
-// Build the multi-line body of the pre-review card: plan, files, first diff.
-// The Core sends these three fields; any of them may be empty.
-// 预审卡正文：计划、涉及文件与首个 diff，任一可为空。
+// Build the multi-line body of the pre-review card: scope line, plan, files, first diff.
+// The Core sends the three content fields; any of them may be empty.
+// 预审卡正文：范围说明 + 计划、涉及文件与首个 diff，任一可为空。
 function preapproveDetail(params: Record<string, unknown>): string {
-  const parts: string[] = [];
+  const parts: string[] = [t("confirm.preapprove.scope")];
   const plan = String(params.plan ?? "").trim();
   const diff = String(params.firstDiff ?? "").trim();
   const files = Array.isArray(params.files)
     ? params.files.map((item) => String(item ?? "").trim()).filter((item) => item.length > 0)
     : [];
   if (plan) {
-    parts.push("实现计划：\n" + plan);
+    parts.push(t("preapprove.plan") + "\n" + plan);
   }
   if (files.length) {
-    parts.push("涉及文件：\n" + files.map((path) => "- " + path).join("\n"));
+    parts.push(t("preapprove.files") + "\n" + files.map((path) => "- " + path).join("\n"));
   }
   if (diff) {
-    parts.push("首个改动：\n" + diff);
+    parts.push(t("preapprove.diff") + "\n" + diff);
   }
-  return parts.length ? parts.join("\n\n") : "（未提供计划与 diff）";
+  if (parts.length === 1) {
+    parts.push(t("preapprove.empty"));
+  }
+  return parts.join("\n\n");
 }
 
 function formatSize(bytes: number): string {
